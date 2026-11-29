@@ -1334,6 +1334,87 @@ With 1 Hz keyframes, latest-wins alone cannot meet a 1 s p95: its served latency
 
 ---
 
+## G20 - Streaming every update to its user costs 2 users of capacity at 1 Hz (15 to 13) in every format, fp32, fp16 or q8, while q8 is a third of fp32's 6.49 MB and changes keyframe PSNR by 0.005 dB
+
+**Question.**
+Issue #2. Every update's Gaussians stayed on the GPU; the server only recorded times.
+How large is an update on the wire in each format, what does each format cost in image quality, and how much capacity does serializing and sending every update cost at G16's 1 Hz protocol?
+Registered in plan mode, approved 2026-11-29.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (5185f07), as approved in plan mode; the header lists what was known when it was written (G16, G19; the update's fields) and the format check, a 2-update smoke run of step A and a dry run that came before it.
+- Branch `feat/stream-updates` on top of G19's (both change `serve()`).
+- `bench/update_format.py` defines one update as one message, SSU1 (`docs/update-format.md`): magic, a JSON header, then `xyz` [N,2,3], `rot` [N,2,4], `scale` [N,2], `opacity` [N,3], `rgb` [N,3]; `fp32`, `fp16`, or `q8` (per channel `min` and `step`; `xyz` uint16, the rest uint8). The encoder runs on the GPU and copies the payload to the host once.
+- `bench/capacity.py --stream <format>`: after each update the server thread encodes it (its time counts against capacity: the next update waits for it) and hands it to a WebSocket server thread (`websockets` 12.0, already in the image), one connection per user on 127.0.0.1; the viewers (`bench/stream_client.py`) run in the server's container and log each receive time. With `--stream`, the SLO holds on delivery (receive time minus release, p95 <= 1 s, every update delivered). `--record-users K` saves users 0..K-1's updates as `.ssu` files.
+- Four arms, all G16's OptD server (`--batch 1 --cache --bf16 --nosync --no-checkpointing --graphs --depth-bf16`, compile off): `off` (G16's, the matched control), `fp32`, `fp16`, `q8`.
+- Bug checks, exit 3 on failure: `probes/update_format_check.py` (no GPU: round trips within each format's precision, alignment for JavaScript typed arrays, 2 users x 3 updates over the transport, the recorded files equal the bytes sent); every timed run's ready lines carry its arm. G19's policy check still passes on this code.
+- Step A (`experiments/streaming/format_quality.py`): the clip's 63 updates (pairs (i, i+1)), each encoded, decoded and rendered with StreamSplat's renderer at t = 0, 0.5, 1; the unit is the update (n = 63, one clip).
+- Step 0: N = batch = 1 back to back, arms interleaved, 2 repeats. Step 1: G16's 1 Hz protocol, N in 12..16, arms interleaved per N and repeat, 2 repeats, G2's stopping rule per arm; capacity = the largest N where both repeats pass. Step 2: recordings for the viewer (#3, #8), not measurements.
+- Run 2026-11-29 13:14-14:30Z at 5185f07 (every `meta.json`), default clocks, nothing redone or aborted, `foreign_procs` empty in all 44 runs.
+
+**Command.**
+```
+bash experiments/streaming/run_G20_stream-updates.sh           # format check, step A, step 0, sweep, recordings; resumable
+bash experiments/streaming/run_G20_stream-updates.sh metrics   # re-derives outputs/streaming/G20/metrics.json and prints the numbers below
+```
+
+**Result.**
+The format check passed; every run's ready lines carried its arm.
+
+Step A, mean over the 63 updates (fp32's keyframe PSNR against the input frames: 33.67 dB):
+
+| format | bytes | encode (ms) | decode (ms) | PSNR against fp32's render at t = 0, 0.5, 1 (dB); minimum | keyframe PSNR change (dB); worst update |
+|---|---|---|---|---|---|
+| `fp32` | 6,488,584 | 1.90 | 1.19 | - | 0 |
+| `fp16` | 3,244,544 | 1.40 | 3.63 | 55.6, 59.8, 55.6; 53.5 | -0.031; -0.045 |
+| `q8` | 2,065,599 | 1.84 | 5.89 | 63.1, 63.9, 63.1; 60.6 | -0.005; -0.007 |
+
+`q8` is closer to `fp32` than `fp16` is: its positions are 16-bit over each update's own range (a step of about 3e-5), finer than fp16 near 1 (about 5e-4).
+
+Step 0, back to back: `off` 15.62 and 15.51 updates/s; `fp32` 13.93, 13.45 (0.879x); `fp16` 14.29, 14.17 (0.914x); `q8` 13.82, 14.08 (0.896x); serialization p50 1.5-2.9 ms.
+
+The sweep:
+
+| N | `off` pass; worst p95 (s) | `fp32` pass; worst delivery p95 (s) | `fp16` | `q8` | service p50 (ms), `off` / `fp32` / `fp16` / `q8` |
+|---|---|---|---|---|---|
+| 12 | 2/2; 0.070, 0.071 | 2/2; 0.087, 0.084 | 2/2; 0.080, 0.077 | 2/2; 0.078, 0.076 | 59-62 / 60-62 / 60 / 60-62 |
+| 13 | 2/2; 0.071, 0.072 | 2/2; 0.092, 0.089 | 2/2; 0.081, 0.080 | 2/2; 0.078, 0.081 | 62 / 69 / 63-64 / 63 |
+| 14 | 2/2; 0.092, 0.076 | 0/2; 2.05, 2.04 (58/60) | 0/2; 1.71, 1.60 (59/60) | 0/2; 2.16, 1.54 (58, 59/60) | 64 / 71 / 71 / 71 |
+| 15 | 2/2; 0.491, 0.238 | 0/2; 6.04, 5.84 | 0/2; 5.13, 5.27 | 0/2; 5.38, 5.50 | 65 / 71 / 71 / 71 |
+| 16 | 0/2; 3.41, 3.83 | not run | not run | not run | 65 / - |
+
+- **Capacity: `off` 15, `fp32`, `fp16` and `q8` 13.**
+  `off` passes N = 15 in both repeats here; G16 passed it in 1 of 2 (capacity 14), so the control sits at the boundary G16 measured.
+- **The cost does not depend on the format.** From N = 14 on, every streaming arm's median service is 71 ms against `off`'s 64-65 ms, the same for 6.49 MB (`fp32`) and 2.07 MB (`q8`) messages, while serialization takes 1.5-2.2 ms.
+  So about 5 ms per update is lost outside the encoder; at N = 12 and 13, when the GPU has idle gaps, the loss is 0-1 ms for `fp16` and `q8` (6-7 ms for `fp32` at 13).
+  The cause was not tested; the sender thread shares the server's Python process (and its GIL) and the viewers its container's CPUs.
+- **Delivery** adds 6-15 ms to the server's p95 at N = 12 (`q8` 6-8, `fp16` 6-9, `fp32` 14-15 ms).
+- **Bandwidth**, a calculation, not a measurement: 13 users at 1 Hz need 27 MB/s (215 Mbit/s) in `q8` and 84 MB/s (675 Mbit/s) in `fp32`.
+- **Memory**: whole-GPU memory is the same in every arm at equal N (4,850-4,858 MiB).
+- **Recordings** (`outputs/streaming/G20/record/`, 660 MB, untracked): `q8` 240 files for 4 users x 60 s, mean 2,065,659 bytes; `fp16` 60 files for user 0, mean 3,244,608 bytes; every file decodes.
+
+**Null.**
+The matched control `off`, G16's server on the same code, interleaved at every N and repeat; back to back it runs 15.57 updates/s against G16's 15.71 and G19's 15.61.
+
+**Against the predictions registered in the runner header.**
+- P1 bytes 6.49, 3.24, 2.07 MB, each ±0.1%: **holds for `fp32` and `fp16`; `q8` is 2.066 MB, 0.2% below the registered value**, a rounding of the registered number, not of the format.
+- P2 encode `fp32` 2-8, `fp16` and `q8` 1-5 ms, decode 1-10 ms, reported only: `fp32` 1.90 ms, below its range; the others inside.
+- P3 renders >= 45 dB against `fp32` at every t, keyframe PSNR within 0.05 dB, refuted if a drop > 0.2 dB: **holds** (minimum 53.5 dB; -0.031 and -0.005 dB).
+- P4 step 0 `fp16` and `q8` 0.90-0.98x `off`, `fp32` 0.85-0.96x, refuted if `q8` < 0.85x: **holds for `fp16` and `fp32`; `q8` 0.896x, just below its range, not refuted.**
+- P5 capacity `off` 14 (13-14), `q8` 14 (13-14), `fp16` 13-14, `fp32` 13 (12-14), refuted if `q8`'s is below `off`'s minus 1: **refuted** (`off` 15, `q8` 13); `fp16` and `fp32` inside their ranges.
+- P6 at N = 12, delivery p95 minus server p95 `q8` and `fp16` <= 50 ms, `fp32` <= 80 ms, refuted if `q8` > 150 ms: **holds** (6-8, 6-9, 14-15 ms).
+- P7 240 `q8` files of about 2.07 MB and 60 `fp16` of about 3.24 MB, all decoding: **holds**.
+
+**Cost.**
+76 min wall clock (13:14-14:30Z): step A 1 min, step 0 4 min, sweep 66 min (34 runs), recordings 3 min; 44 timed runs, none redone; the lab's own GPU, no charge.
+
+**What it overturns.**
+- The registration's expectation that a smaller format keeps capacity: the bytes are not what costs capacity on this machine; about 5 ms per update outside the encoder is, in every format.
+- No earlier entry is refuted. `off` passing N = 15 in both repeats (G16: 1 of 2) moves no conclusion: G16's capacity of 14 was one repeat short at 15.
+`q8` is the format carried forward (a third of `fp32`, no visible change); the next step is to take the send path out of the server's loop and measure whether capacity returns.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
@@ -1359,3 +1440,4 @@ With 1 Hz keyframes, latest-wins alone cannot meet a 1 s p95: its served latency
 | The 1 Hz capacity is the largest N below the server's back-to-back throughput (G15's reading; G16 P6) | G16 | `fast` fails at 11 below its 11.64 updates/s (57/60 updates, p95 3.6 s) and `depthbf16` passes 15 below 15.71 in 1 of 2 repeats: capacity 10 and 14, one grid step below the rule in both arms, inside P6's tolerance; N passed up to about 0.89 of the rate. |
 | `reproduce.sh` builds both images from a fresh public clone (G17 P2) | G17 | The TeX image's `tlmgr install` failed on a CTAN mirror; 208f59f ships the two `.sty` files instead; rerun as G18. |
 | Removing the host waits gives 1.02x at batch 4 (G13 title and table) | G17 | A rounding error: the ratio of the means is 1.0147, so 1.01x, as G13's "+1.5%" says. |
+| Streaming every update in `q8` costs at most one user of capacity (G20 P5) | G20 | `off` 15, `q8` 13 (`fp16` and `fp32` 13 too): from N = 14 every streaming arm's service is 71 ms against 64-65, in every format, with 1.5-2.2 ms of it serialization. |
