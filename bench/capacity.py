@@ -370,6 +370,58 @@ class Streamer:
         self.loop.call_soon_threadsafe(self.loop.stop)
 
 
+SLOT_BYTES, SLOTS = 8 << 20, 32  # --stream-sender process: a shared-memory ring of 32 slots of 8 MiB (fp32 is 6.2 MiB)
+
+
+def sender_main(n, port, run, record, shm_name, work, free, ready):
+    """The sender process of --stream-sender process (G22): Streamer's WebSocket server and viewers, fed from the
+    shared-memory ring. work carries (slot, length, rank) or None; a slot goes back on free once copied out."""
+    from multiprocessing import shared_memory
+    shm = shared_memory.SharedMemory(name=shm_name)
+    streamer = Streamer(n, port, run, record)
+    ready.set()
+    while (item := work.get()) is not None:
+        slot, length, rank = item
+        message = bytes(shm.buf[slot * SLOT_BYTES:slot * SLOT_BYTES + length])
+        free.put(slot)
+        streamer.send(rank, message)
+    streamer.close()
+    shm.close()
+
+
+class ProcessStreamer:
+    """--stream-sender process (G22): Streamer in its own process, so the server's process keeps its GIL to itself.
+    send() copies the message into a free slot of a shared-memory ring and queues (slot, length, rank); it waits only
+    when all slots are in flight."""
+
+    def __init__(self, n, port, run, record):
+        import multiprocessing
+        from multiprocessing import shared_memory
+        context = multiprocessing.get_context("spawn")  # no fork of a process that holds a CUDA context
+        self.shm = shared_memory.SharedMemory(create=True, size=SLOT_BYTES * SLOTS)
+        self.work, self.free, ready = context.SimpleQueue(), context.SimpleQueue(), context.Event()
+        for slot in range(SLOTS):
+            self.free.put(slot)
+        self.process = context.Process(target=sender_main, args=(n, port, str(run), record, self.shm.name, self.work,
+                                                                 self.free, ready), daemon=True)
+        self.process.start()
+        if not ready.wait(180):
+            raise RuntimeError("the sender process did not start")
+
+    def send(self, rank, message):
+        if len(message) > SLOT_BYTES:
+            raise ValueError(f"a {len(message)}-byte message does not fit a slot")
+        slot = self.free.get()
+        self.shm.buf[slot * SLOT_BYTES:slot * SLOT_BYTES + len(message)] = message
+        self.work.put((slot, len(message), rank))
+
+    def close(self):
+        self.work.put(None)
+        self.process.join(timeout=360)
+        self.shm.close()
+        self.shm.unlink()
+
+
 def serve(args):
     """One process, --n users: the release schedule, termination and log lines of user, for every user at once.
     G19 adds two switches; with neither, the loop is G16's.
@@ -403,13 +455,17 @@ def serve(args):
                 if stream != "off":  # the encoder's first calls allocate
                     update_format.encode(warm_gs, 0, stream, {})
         service_estimate = percentile(warm_services, .5)
-        streamer = Streamer(args.n, args.stream_port, args.out, args.record_users) if stream != "off" else None
+        sender = ProcessStreamer if getattr(args, "stream_sender", "thread") == "process" else Streamer
+        streamer = sender(args.n, args.stream_port, args.out, args.record_users) if stream != "off" else None
+        if getattr(args, "switch_interval", 0):  # G22: the interpreter's GIL switch interval (default 0.005 s)
+            sys.setswitchinterval(args.switch_interval)
         torch.cuda.reset_peak_memory_stats()
         for rank in range(args.n):
             emit(rank, event="ready", weight_bytes=weight_bytes, reserved=torch.cuda.memory_reserved(),
                  python_optimize=not __debug__,  # true under -O (--nosync)
                  depth_bf16=getattr(args, "depth_bf16", False),  # what the server itself received
-                 admission=admission, latest_wins=latest_wins, stream=stream)
+                 admission=admission, latest_wins=latest_wins, stream=stream,
+                 stream_sender=getattr(args, "stream_sender", "thread"), switch_interval=sys.getswitchinterval())
         Path(args.barrier, "ready.0").touch()
         go = Path(args.barrier, "go")
         while not go.exists():
@@ -629,7 +685,8 @@ def summarise(run, args, procs, t_go):
     return {"n": args.n, "k": args.k, "period": args.period, "mps": args.mps,
             **({"batch": args.batch, "cache": args.cache, "bf16": args.bf16, "nosync": args.nosync, "checkpointing": args.checkpointing, "graphs": args.graphs, "depth_bf16": args.depth_bf16,
                 "admission": args.admission, "admission_margin": args.admission_margin, "latest_wins": args.latest_wins,
-                "stream": args.stream} if args.batch else {}),
+                "stream": args.stream, "stream_sender": args.stream_sender, "switch_interval": args.switch_interval}
+               if args.batch else {}),
             "slo": args.slo, "expected": expected, "rejected": sum(entry["rejected"] for entry in users),
             "all_meet_slo": all(entry["meets_slo"] for entry in users if not entry["rejected"]), "users": users,
             "proc_vram_mib_max": proc_mib, "foreign_procs": sorted(foreign), "gpu_util_mean": sum(util) / len(util) if util else None,
@@ -665,7 +722,8 @@ def sweep(args):
                  "--depth-bf16" if args.depth_bf16 else "--no-depth-bf16",
                  "--admission" if args.admission else "--no-admission", "--admission-margin", args.admission_margin,
                  "--latest-wins" if args.latest_wins else "--no-latest-wins",
-                 "--stream", args.stream, "--stream-port", args.stream_port, "--record-users", args.record_users]
+                 "--stream", args.stream, "--stream-port", args.stream_port, "--record-users", args.record_users,
+                 "--stream-sender", args.stream_sender, "--switch-interval", args.switch_interval]
     workers = 1 if args.batch else args.n
     containers = [f"capacity-{os.getpid()}-{rank}" for rank in range(workers)] if args.model == "streamsplat" else []
 
@@ -772,6 +830,10 @@ def main():
     parser.add_argument("--stream-port", type=int, default=8765)
     parser.add_argument("--record-users", type=int, default=0,
                         help="with --stream: the viewers save users 0..k-1's updates as .ssu files under <run>/record")
+    parser.add_argument("--stream-sender", choices=["thread", "process"], default="thread",
+                        help="with --stream: send from a thread of the server's process (G20) or from its own process (G22)")
+    parser.add_argument("--switch-interval", type=float, default=0.0,
+                        help="with --batch: set the server's GIL switch interval in seconds (0 keeps Python's 0.005; G22)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--run-dir")
     parser.add_argument("--rank", type=int, default=0)
