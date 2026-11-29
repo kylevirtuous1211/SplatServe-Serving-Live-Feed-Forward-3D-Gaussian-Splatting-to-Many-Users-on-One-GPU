@@ -359,9 +359,9 @@ def serve(args):
         done = [0] * args.n
         active = set(range(args.n))
         undecided, admitted = set(range(args.n)) if admission else set(), set()
-        last = math.ceil(args.duration / args.period) - 1  # the index of each user's last keyframe
+        last = math.ceil(args.duration / args.period) - 1 if args.period else None  # each user's last keyframe
         if args.max_updates:
-            last = min(last, args.max_updates - 1)
+            last = args.max_updates - 1 if last is None else min(last, args.max_updates - 1)
 
         def release(rank):
             return origin[rank] + done[rank] * args.period
@@ -708,6 +708,8 @@ def main():
         parser.error("--depth-bf16 needs --batch")
     if (args.admission or args.latest_wins) and not args.batch:
         parser.error("--admission and --latest-wins need --batch")
+    if (args.admission or args.latest_wins) and args.period == 0:
+        parser.error("--admission and --latest-wins need --period > 0")
     {"user": user, "server": serve, "sweep": sweep}[args.mode](args)
 
 
