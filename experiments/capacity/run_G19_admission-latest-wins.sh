@@ -133,8 +133,8 @@ check_no_mps
 wait_free
 nvidia-smi --query-gpu=name,driver_version,clocks.sm,clocks.max.sm,clocks.applications.graphics --format=csv \
   > "$OUT/checks/clocks.txt"
-idle=$(nvidia-smi --query-gpu=clocks.sm --format=csv,noheader,nounits | head -1)
-if [ "$idle" -gt 1000 ]; then  # an idle card at default clocks drops far below this; G16 ran at default clocks
+idle=$(for i in 1 2 3 4 5 6 7 8 9 10; do nvidia-smi --query-gpu=clocks.sm --format=csv,noheader,nounits | head -1; sleep 1; done | sort -n | head -1)
+if [ "$idle" -gt 1000 ]; then  # the lowest of 10 idle samples: at default clocks it drops far below this, locked it stays; G16 ran at default clocks
   echo "the idle SM clock is $idle MHz: the clocks look locked (sudo nvidia-smi -rgc resets them)"; exit 1
 fi
 
