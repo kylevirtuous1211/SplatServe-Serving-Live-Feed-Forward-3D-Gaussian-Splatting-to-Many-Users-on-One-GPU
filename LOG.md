@@ -1415,6 +1415,81 @@ The matched control `off`, G16's server on the same code, interleaved at every N
 
 ---
 
+## G22 - Keeping the input frames in page-locked memory gives back the 2 users that streaming cost: `q8` streaming serves 15 at 1 Hz with pinned frames against 13 without, as many as not streaming at all
+
+**Question.**
+Follow-up of G20 (issue #2). Streaming every update cost 2 users of capacity in every format; the median service rose from 64-65 to 71 ms while serialization took 1.5-2.2 ms.
+Where do the other ms go, and does keeping the input frames in page-locked memory give the capacity back?
+Registered in plan mode, approved 2026-11-29.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (41a99c9), as approved in plan mode, with the diagnostics below written into it before the run.
+- Diagnostics before the registration (back to back at N = 1, scripts in `outputs/scratch`, not results):
+  - a sender process with a shared-memory ring and a 0.5 ms GIL switch interval (both at d4ce84f, removed in 41a99c9) did not help: 13.88 and 14.03 updates/s against 13.95 for G20's sender thread and 15.99 without streaming;
+  - encoding without sending did not slow the next update (62-64 ms); sending did, from a thread or from another process alike (62.5-63.5 to 69.1-69.4 ms);
+  - the loss was in the depth stage, and in it in `upload_keyframes`: the pageable host-to-device copy of the keyframe's pixels took 0.95-1.3 ms without sending and 9.6-9.9 ms while sending, the depth graph 26.3-26.4 ms either way; with pinned frames the copy took 0.20 ms, 0.53-0.55 ms while sending.
+- `bench/capacity.py --pinned-inputs` (41a99c9): the clip's frames are pinned once, as a server would receive frames into pinned buffers, and `upload_keyframes` copies each with `non_blocking=True` and stacks them on the GPU; the values are the same.
+- Four arms, all G16's OptD server: `off` (the matched control), `pinned` (`--pinned-inputs`), `q8` (`--stream q8`, G20's), `q8pinned` (both).
+- Bug checks, exit 3 on failure: `probes/pinned_upload_check.py` (GPU, no model: pinned and pageable uploads bitwise equal for 1 and 3 frames); G20's `probes/update_format_check.py`; every timed run's ready lines carry its arm's `--stream` and `--pinned-inputs`.
+- Step 0: N = batch = 1 back to back, arms interleaved, 2 repeats. Step 1: G16's 1 Hz protocol (SLO on delivery for the streaming arms, as G20), N in 13..17, arms interleaved per N and repeat, 2 repeats, G2's stopping rule per arm.
+- Run 2026-11-29 14:47-16:02Z at 41a99c9 (every `meta.json`), default clocks, 44 runs, none redone or aborted, `foreign_procs` empty in all.
+
+**Command.**
+```
+bash experiments/streaming/run_G22_pinned-inputs.sh           # bug checks, step 0, sweep; resumable
+bash experiments/streaming/run_G22_pinned-inputs.sh metrics   # re-derives outputs/streaming/G22/metrics.json and prints the numbers below
+```
+
+**Result.**
+Both bug checks passed; every run's ready lines carried its arm.
+
+Step 0, back to back (r1, r2):
+
+| arm | updates/s | service p50 (ms) | depth stage p50 (ms, upload included) |
+|---|---|---|---|
+| `off` | 15.53, 14.98 | 62.1, 64.9 | 27.8, 30.4 |
+| `pinned` | 16.63, 16.65 (1.091x `off`) | 59.7, 59.6 | 25.7, 25.6 |
+| `q8` | 13.92, 14.30 (0.925x `off`) | 69.0, 68.6 | 35.5, 35.6 |
+| `q8pinned` | 15.87, 15.78 (0.951x `pinned`, 1.038x `off`) | 60.3, 60.2 | 26.5, 26.6 |
+
+The sweep (worst user's p95 in s, on delivery for the streaming arms; service and depth stage p50 in ms):
+
+| N | `off` | `pinned` | `q8` | `q8pinned` |
+|---|---|---|---|---|
+| 13 | 2/2; 0.073, 0.073; 62.3; 28.4 | 2/2; 0.062, 0.062; 60.1; 25.9 | 2/2; 0.078, 0.081; 63.3; 29.2 | 2/2; 0.073, 0.068; 60.3; 26.1 |
+| 14 | 2/2; 0.075, 0.074; 64.0; 29.4 | 2/2; 0.064, 0.064; 61.0; 27.0 | 0/2; 1.84, 1.81 (59/60); 70.8; 36.3 | 2/2; 0.070, 0.071; 61.5; 27.2 |
+| 15 | 2/2; 0.173, 0.282; 64.9; 29.6 | 2/2; 0.065, 0.065; 62.8; 27.6 | 0/2; 5.25, 5.37; 70.6; 36.3 | 2/2; 0.092, 0.150; 62.8; 27.7 |
+| 16 | 0/2; 3.61, 3.29 (57/60); 64.9; 29.3 | 0/2; 1.27, 1.28 (59/60); 63.6; 28.0 | not run | 0/2; 3.30, 3.38 (57/60); 63.4; 28.2 |
+| 17 | 0/2; 7.07, 7.10; 65.3; 29.6 | 0/2; 5.14, 4.99; 64.0; 28.3 | not run | 0/2; 6.65, 6.64; 63.4; 28.1 |
+
+- **Capacity: `off` 15, `pinned` 15, `q8` 13, `q8pinned` 15.** Streaming with pinned frames serves as many users as not streaming.
+- **The mechanism**: at N = 14, `q8`'s depth stage is 36.3 ms against `off`'s 29.4 (+6.9 ms), `q8pinned`'s 27.2 against `pinned`'s 27.0 (+0.2 ms); the service follows (+6.8 and +0.5 ms). The extra time of G20 was the pageable upload.
+- **Pinned frames help without streaming too**: 1.09x back to back, 2.5-3 ms less service under load, and p95 at N = 15 of 0.065 s against 0.17-0.28 s; `pinned` misses N = 16 narrowly (59/60 updates, p95 1.27 s), so the capacity stays 15 on this grid.
+- `off`'s depth stage is already 2-3 ms above `pinned`'s at every N without any sending, so the pageable copy is slow under load in general, not only next to the sender; why a pageable copy slows down (to 9-10 ms for about 1.5 MB in the diagnostics) was not found: Nsight Systems is not installed on this machine.
+- Delivery adds 5-10 ms to the server's p95 for `q8pinned` at N = 13.
+- Whole-GPU memory is the same in every arm at equal N (4,852-4,972 MiB).
+
+**Null.**
+The matched control `off`, G16's server on the same code, interleaved at every N and repeat (capacity 15, as G20's `off`); and `q8` reproduces G20's `q8` (capacity 13; service 70.6-70.8 ms from N = 14 against G20's 70.4-71.0).
+
+**Against the predictions registered in the runner header.**
+- P1 step 0 `off` 15.0-16.5, `pinned` 1.00-1.04x `off`, `q8` 0.86-0.93x, `q8pinned` 0.95-1.00x `pinned`, refuted if `q8pinned` < 0.93x `pinned`: **holds** (15.26; `pinned` 1.091x, above its range, not refuted; 0.925x; 0.951x).
+- P2 depth stage at step 0, `q8` 5-12 ms above `off`, `q8pinned` within 1.5 ms of `pinned`, refuted if more than 3 ms above: **holds** (+6.5 ms; +0.9 ms).
+- P3 capacity `off` 14-15, `pinned` 14-16 and not below `off`, `q8` 13 (12-14), `q8pinned` equal to `pinned` or one less, refuted if below `pinned` minus 1 or not above `q8`: **holds** (15, 15, 13, 15).
+- P4 service p50 at N = 14, `q8pinned` within 2 ms of `pinned`, refuted if more than 4 ms: **holds** (+0.5 ms).
+- P5 delivery p95 minus server p95 at N = 13 for `q8pinned` <= 50 ms: **holds** (5-10 ms).
+
+**Cost.**
+75 min wall clock (14:47-16:02Z); 44 timed runs, none redone; the diagnostics before it about 15 GPU minutes; the lab's own GPU, no charge.
+
+**What it overturns.**
+- G20's reading that about 5 ms per update is lost "outside the encoder" to the sender: it is lost in the pageable upload of the next keyframe, and pinned frames remove it.
+- The GIL reading of G20's open question (diagnostics above): a sender process did not help.
+- No measured number of an earlier entry is refuted.
+The configuration carried forward is OptD with `--pinned-inputs`, and `--stream q8` when streaming.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
