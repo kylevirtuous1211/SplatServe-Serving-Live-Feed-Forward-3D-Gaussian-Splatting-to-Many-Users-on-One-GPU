@@ -1245,8 +1245,8 @@ Do admission control and latest-wins keep the users the server serves within the
 Registered in plan mode, approved 2026-11-29.
 
 **Setup.**
-- Lane: exploratory; registration in the runner header (7e24ad4), as approved in plan mode; the header lists what was known when it was written (G16; a queueing simulation of the four arms, not a result) and the policy check and dry run that came before it.
-- `bench/capacity.py` `serve()` gains two switches (7e24ad4); with neither it is G16's loop:
+- Lane: exploratory; registration in the runner header (4bab1a8), as approved in plan mode; the header lists what was known when it was written (G16; a queueing simulation of the four arms, not a result) and the policy check and dry run that came before it.
+- `bench/capacity.py` `serve()` gains two switches (4bab1a8); with neither it is G16's loop:
   - `--admission`: a user joins at its first release and is admitted only if (admitted + 1) / period <= `--admission-margin` (0.89, G16's capacity boundary) x the throughput the server measures (the median warm-up update, then an EWMA of each update's service); a rejected user stays out for the run.
   - `--latest-wins`: a served user gets its newest released keyframe; the older unserved ones are dropped, and the update pairs the newest with the last served keyframe. Keyframes still waiting when the schedule ends are dropped too, so every keyframe is served or dropped once.
 - `summarise()`: a dropped keyframe counts as handled (served + dropped >= expected); a rejected user has no SLO; new per-user fields `rejected`, `dropped`, `age_mean`, `age_p95` (freshness: the age of the newest keyframe whose update has finished, sampled every 0.05 s from 5 s after the user's first release to the end of its schedule).
@@ -1255,9 +1255,9 @@ Registered in plan mode, approved 2026-11-29.
 - Step 0: N = batch = 1 back to back (`--period 0 --max-updates 20 --warmup 3`), 2 repeats.
 - Step 1: G16's 1 Hz protocol (period 1 s, phases evenly staggered, 60 s, 3 warm-ups; SLO p95 <= 1.0 s), N in 14 16 18 20 22 24, the four arms interleaved per N and repeat, 2 repeats, every point run (no stopping rule: the question is the overloaded regime). The unit is the run (n = 2 per point); numbers are per repeat.
 - Deviations from the registration, both before or outside any timed number:
-  - 8bfe781: the clock guard read one idle sample, which nvidia-smi's own query lifts (240-1830 MHz at idle), and stopped the first start before any run; it now takes the lowest of 10 samples.
-  - 3ad2282: the new keyframe index divided by the period, so the two step-0 runs (`--period 0`) crashed with no update. The fix touches only `--period 0` (and makes the two switches require a period); it was swapped in atomically while the sweep ran, which uses period 1 and so runs the same code before and after. The crashed step-0 runs are in `_redo/`; step 0 was rerun after the sweep.
-- Run 2026-11-29 10:57:38-12:32:23Z on the RTX 6000 Ada, driver 595.91.07, default clocks (idle 240 MHz, max 3105 MHz), image `streamsplat:5d686e9` rebuilt from `docker/streamsplat/Dockerfile` (154 packages, as G17's); 50 runs, the first sweep run at 8bfe781, the rest at 3ad2282; `foreign_procs` is empty in every run, none redone or aborted.
+  - 0fe4821: the clock guard read one idle sample, which nvidia-smi's own query lifts (240-1830 MHz at idle), and stopped the first start before any run; it now takes the lowest of 10 samples.
+  - 736aed5: the new keyframe index divided by the period, so the two step-0 runs (`--period 0`) crashed with no update. The fix touches only `--period 0` (and makes the two switches require a period); it was swapped in atomically while the sweep ran, which uses period 1 and so runs the same code before and after. The crashed step-0 runs are in `_redo/`; step 0 was rerun after the sweep.
+- Run 2026-11-29 10:57:38-12:32:23Z on the RTX 6000 Ada, driver 595.91.07, default clocks (idle 240 MHz, max 3105 MHz), image `streamsplat:5d686e9` rebuilt from `docker/streamsplat/Dockerfile` (154 packages, as G17's); 50 runs, the first sweep run at 0fe4821, the rest at 736aed5; `foreign_procs` is empty in every run, none redone or aborted. The runs' `meta.json` record 8bfe781 and 3ad2282, the same trees as 0fe4821 and 736aed5 before the commits were re-authored for the push.
 
 **Command.**
 ```
