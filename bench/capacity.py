@@ -107,7 +107,8 @@ def load_streamsplat_inputs(args):
     from PIL import Image
     from model.depth_wrapper import DepthAnythingWrapper
     model, opt = load_streamsplat(args.compile, checkpointing=getattr(args, "checkpointing", True))
-    depth_model = DepthAnythingWrapper(opt.depth_model_name).to("cuda")
+    # --depth-model (G23): the Depth Anything V2 size; the released config's is vitl
+    depth_model = DepthAnythingWrapper(getattr(args, "depth_model", None) or opt.depth_model_name).to("cuda")
     height, width = opt.image_height, opt.image_width
     model_inputs, depth_inputs = [], []
     for array in iio.get_reader(args.video):
@@ -418,7 +419,7 @@ def serve(args):
                  python_optimize=not __debug__,  # true under -O (--nosync)
                  depth_bf16=getattr(args, "depth_bf16", False),  # what the server itself received
                  admission=admission, latest_wins=latest_wins, stream=stream,
-                 pinned_inputs=getattr(args, "pinned_inputs", False))
+                 pinned_inputs=getattr(args, "pinned_inputs", False), depth_model=getattr(args, "depth_model", "vitl"))
         Path(args.barrier, "ready.0").touch()
         go = Path(args.barrier, "go")
         while not go.exists():
@@ -638,7 +639,7 @@ def summarise(run, args, procs, t_go):
     return {"n": args.n, "k": args.k, "period": args.period, "mps": args.mps,
             **({"batch": args.batch, "cache": args.cache, "bf16": args.bf16, "nosync": args.nosync, "checkpointing": args.checkpointing, "graphs": args.graphs, "depth_bf16": args.depth_bf16,
                 "admission": args.admission, "admission_margin": args.admission_margin, "latest_wins": args.latest_wins,
-                "stream": args.stream, "pinned_inputs": args.pinned_inputs} if args.batch else {}),
+                "stream": args.stream, "pinned_inputs": args.pinned_inputs, "depth_model": args.depth_model} if args.batch else {}),
             "slo": args.slo, "expected": expected, "rejected": sum(entry["rejected"] for entry in users),
             "all_meet_slo": all(entry["meets_slo"] for entry in users if not entry["rejected"]), "users": users,
             "proc_vram_mib_max": proc_mib, "foreign_procs": sorted(foreign), "gpu_util_mean": sum(util) / len(util) if util else None,
@@ -675,7 +676,7 @@ def sweep(args):
                  "--admission" if args.admission else "--no-admission", "--admission-margin", args.admission_margin,
                  "--latest-wins" if args.latest_wins else "--no-latest-wins",
                  "--stream", args.stream, "--stream-port", args.stream_port, "--record-users", args.record_users,
-                 "--pinned-inputs" if args.pinned_inputs else "--no-pinned-inputs"]
+                 "--pinned-inputs" if args.pinned_inputs else "--no-pinned-inputs", "--depth-model", args.depth_model]
     workers = 1 if args.batch else args.n
     containers = [f"capacity-{os.getpid()}-{rank}" for rank in range(workers)] if args.model == "streamsplat" else []
 
@@ -784,6 +785,8 @@ def main():
                         help="with --stream: the viewers save users 0..k-1's updates as .ssu files under <run>/record")
     parser.add_argument("--pinned-inputs", action=argparse.BooleanOptionalAction, default=False,
                         help="with --batch --cache: keep the clip's frames in page-locked memory and upload them by DMA (G22)")
+    parser.add_argument("--depth-model", choices=["vitl", "vitb", "vits"], default="vitl",
+                        help="streamsplat: the Depth Anything V2 size (G23); the released config uses vitl")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--run-dir")
     parser.add_argument("--rank", type=int, default=0)
