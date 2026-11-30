@@ -1579,6 +1579,74 @@ About 2 h 20 min wall clock: the bug checks before 02:04Z, step 0 02:04-02:10Z, 
 
 ---
 
+## G24 - At one keyframe per second the novel frames score 17.7 dB of the authors' PSNR, 5.9 dB below the report's 23.6 at 4.8 keyframes per second; each halving of the keyframe rate costs 2.56 dB, and ViT-S or ViT-B depth costs nothing at any rate
+
+**Question.**
+Issue #6: the quality side of the per-user knob table.
+The report's quality (G8, G12, G16) is measured on keyframes 5 frames apart (about 4.8 per second at DAVIS's 24 fps), its capacity at one keyframe per user per second (24 frames apart).
+How does the authors' DAVIS 2017 val PSNR change with the keyframe gap, for each depth model?
+Registered in plan mode, approved 2026-11-30.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (a21ae5e), as approved in plan mode, written after G23's results (listed in the header) and before this run.
+- `davis_eval.py eval --gap g` (a21ae5e): frames i and i+g are the model's two inputs and the 4 novel frames are i + round(k g / 5), k = 1..4, rendered at their true times. `SplatModel.forward` normalises the timestamps by the last one and its predictor reads only the first and last frames (`model/model_utils.py`), so the window is the authors' with wider spacing; g = 5 is G8's window exactly (offsets 0..5).
+- No server runs and no new depth maps: G23's bf16 maps per model, and G23's windows at gap 5. `eval --bf16` on the 30 val sequences.
+- Gaps 8, 12, 24 on all 30 sequences, 48 on the 24 sequences longer than 48 frames; `vitl` and `vits` at every gap, `vitb` at 24.
+- The unit is the sequence: windows are averaged per sequence, then over sequences (so `vitl` at gap 5 is 23.608 dB here against G23's window mean 23.749). Model changes are paired per window at equal gaps.
+- Bug check, exit 3 on failure: `eval --gap 5` on judo with G23's ViT-L maps reproduces G23's rows bit for bit.
+- Run 2026-11-30 07:09-08:25Z at a21ae5e.
+
+**Command.**
+```
+G23_DAVIS=<G23's outputs/capacity/G23/davis> bash experiments/capacity/run_G24_quality-vs-keyframe-gap.sh   # resumable
+bash experiments/capacity/run_G24_quality-vs-keyframe-gap.sh metrics   # re-derives outputs/capacity/G24/metrics.json
+```
+
+**Result.**
+The bug check passed: `--gap 5` reproduced G23's 29 judo rows bit for bit.
+
+Mean over sequences (dB); the last two columns on the 24 sequences that every gap covers:
+
+| model@gap | keyframes per second | windows | `psnr_given` | `psnr_novel` | `psnr_given`, 24 seq. | `psnr_novel`, 24 seq. |
+|---|---|---|---|---|---|---|
+| `vitl`@5 | 4.8 | 1,849 | 37.794 | 23.608 | 37.621 | 24.218 |
+| `vitl`@8 | 3 | 1,759 | 37.761 | 21.343 | 37.606 | 21.897 |
+| `vitl`@12 | 2 | 1,639 | 37.731 | 20.202 | 37.579 | 20.759 |
+| `vitl`@24 | 1 | 1,279 | 37.719 | 17.687 | 37.530 | 18.138 |
+| `vitl`@48 | 0.5 | 603 | - | - | 37.431 | 16.751 |
+| `vits`@5 | 4.8 | 1,849 | 37.828 | 23.581 | 37.661 | 24.199 |
+| `vits`@8 | 3 | 1,759 | 37.800 | 21.355 | 37.646 | 21.915 |
+| `vits`@12 | 2 | 1,639 | 37.767 | 20.212 | 37.623 | 20.771 |
+| `vits`@24 | 1 | 1,279 | 37.752 | 17.700 | 37.572 | 18.146 |
+| `vits`@48 | 0.5 | 603 | - | - | 37.482 | 16.753 |
+| `vitb`@24 | 1 | 1,279 | 37.732 | 17.694 | 37.553 | 18.144 |
+
+- **The novel frames fall 2.56 dB per doubling of the gap** (per-sequence slope over gaps 5, 8, 12, 24, mean over 30 sequences; 1.44 to 3.59), strictly in all 30 sequences; from gap 24 to 48 a further 1.39 dB on the 24 long sequences.
+- **At one keyframe per second, `psnr_novel` is 17.69 dB** (window mean 17.86) against 23.61 (23.75) at the report's gap 5: the report's quality and its capacity are 5.9 dB apart.
+- **The keyframes themselves barely move**: `psnr_given` changes by -0.075 dB from gap 5 to 24.
+- **The depth model costs nothing at any gap**: `vits` against `vitl`, paired per window, changes `psnr_novel` by -0.022 (gap 5), +0.015 (8), +0.010 (12), +0.011 (24), +0.004 dB (48); `vitb` +0.007 at 24. The windows dropping > 0.5 dB with `vits` shrink as the gap grows, 6.8%, 3.1%, 1.4%, 0.3% and 0% (`vitb` at 24: 0%), and its per-doubling slope is 2.54 against `vitl`'s 2.56 dB.
+
+**Null.**
+`vitl`, the released depth model, at every gap; and at gap 5 G23's windows, which `--gap 5` reproduces bit for bit.
+
+**Against the predictions registered in the runner header.**
+- P1 the gap-5 check passes: **holds**.
+- P2 `vitl` `psnr_novel` 1.2-2.6 dB per doubling, strictly decreasing in >= 26 of 30 sequences, 19.0-21.5 dB at gap 24, refuted if the slope is < 0.8 or > 3.5 dB or fewer than 22 sequences are monotone: **holds for the slope and the monotonicity** (2.56 dB, at the top of the range; 30 of 30); **the level at gap 24 is below its range** (17.69 dB), not a refutation condition.
+- P3 `vitl` `psnr_given` -2.0 to +0.2 dB from gap 5 to 24: **holds** (-0.075).
+- P4 `vits` and `vitb` within -0.15 to +0.10 dB of `vitl` at every gap, refuted if a mean drops > 0.3 dB: **holds** (-0.022 to +0.015).
+- P5 `vits`'s slope within 0.3 dB of `vitl`'s, refuted if more than 0.6 dB apart: **holds** (0.015 dB apart).
+- P6 gap 48 1.0-3.0 dB below gap 24 on the same sequences: **holds** (1.39).
+
+**Cost.**
+76 min wall clock (07:09-08:25Z), 9 evaluations and the check; the lab's own GPU, no charge.
+
+**What it overturns.**
+- The report's pairing of capacity (one keyframe per user per second) with its quality (keyframes 5 frames apart): at the capacity's rate the novel frames are 5.9 dB worse than the quality the report states. Every capacity number should be read with the rate it was measured at.
+- G23's caution about ViT-S's per-window spread holds only at gap 5; at one keyframe per second it moves 0.3% of windows by more than 0.5 dB, and the mean not at all.
+- For issue #6: the depth model is capacity at no quality cost, and the keyframe rate is the knob that trades quality against GPU time (2.56 dB per doubling).
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
