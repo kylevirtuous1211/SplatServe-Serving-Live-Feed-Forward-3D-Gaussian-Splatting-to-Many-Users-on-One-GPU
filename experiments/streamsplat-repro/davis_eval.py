@@ -8,8 +8,11 @@
                                              : davis_bear.py depth for each sequence not yet marked .done;
                                                --bf16 (G16) runs the depth model under bf16 autocast;
                                                --model (G23) picks the Depth Anything V2 size (default vitl).
-  eval [--bf16] <frames-root> <depth-root> <jsonl> <split> <seq>...
-                                             : every 6-frame window i..i+5 of each sequence, sampled and loaded as
+  eval [--bf16] [--gap g] <frames-root> <depth-root> <jsonl> <split> <seq>...
+                                             : (--gap, G24) keyframes g frames apart: frames i and i+g are the model's
+                                               two inputs and the 4 novel frames are i + round(k g / 5), k = 1..4, at
+                                               their true times; g = 5 (the default) is the window below exactly.
+                                               Without --gap: every 6-frame window i..i+5 of each sequence, sampled and loaded as
                                                datasets/provider_davis.py does unshuffled (output_frames = 6 gives
                                                interval 1), through SplatModel.forward; records the authors' own
                                                metrics['psnr_given'] (the two keyframes) and ['psnr_novel'] (the
@@ -62,28 +65,30 @@ def depth(frames_root, depth_root, sequences, bf16=False, model_name="vitl"):
             done.touch()
 
 
-def evaluate(frames_root, depth_root, jsonl, split, sequences, bf16=False):
+def evaluate(frames_root, depth_root, jsonl, split, sequences, bf16=False, gap=5):
     import torch, torchvision.transforms as tf
     from PIL import Image
     model = load_model("cuda")
     image = tf.Compose([tf.Resize((288, 512)), tf.ToTensor()])  # DAVISDataset.transform
     nearest = tf.Compose([tf.Resize((288, 512), interpolation=tf.InterpolationMode.NEAREST), tf.ToTensor()])
+    offsets = [0] + [round(k * gap / 5) for k in range(1, 5)] + [gap]  # gap 5: 0..5
+    assert gap >= 5 and len(set(offsets)) == 6, gap
     with open(jsonl, "a") as out, torch.no_grad():
         for sequence in sequences:
             frames = sorted(Path(frames_root, sequence).glob("*.jpg"), key=lambda path: float(path.stem))
-            for start in range(len(frames) - 5):
-                window = frames[start:start + 6]
+            for start in range(len(frames) - gap):
+                window = [frames[start + offset] for offset in offsets]
                 depth_path = lambda path: Path(depth_root, sequence, f"{path.stem}_pred.png")
                 # the first frame's depth is resized nearest, the others bilinear, as __getitem__ does
                 depths = [nearest(Image.open(depth_path(window[0])))] + [image(Image.open(depth_path(path))) for path in window[1:]]
                 data = {"frames": torch.stack([image(Image.open(path).convert("RGB")) for path in window])[None].cuda(),
                         "depths": torch.stack(depths)[None].cuda(),
-                        "timestamps": torch.arange(6, dtype=torch.float32)[None].cuda(), "supv_masks": None}
+                        "timestamps": torch.tensor(offsets, dtype=torch.float32)[None].cuda(), "supv_masks": None}
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
                     metrics = model(data)["metrics"]
-                out.write(json.dumps({"split": split, "seq": sequence, "start": start,
+                out.write(json.dumps({"split": split, "seq": sequence, "start": start, **({"gap": gap} if gap != 5 else {}),
                                       "psnr_given": metrics["psnr_given"].item(), "psnr_novel": metrics["psnr_novel"].item()}) + "\n")
-            print(f"{split} {sequence}: {len(frames) - 5} windows", flush=True)
+            print(f"{split} {sequence}: {max(len(frames) - gap, 0)} windows", flush=True)
 
 
 def compare_depth(root, reference_root, json_path, sequences):
@@ -139,7 +144,10 @@ if __name__ == "__main__":
     elif mode == "eval":
         bf16 = arguments[0] == "--bf16"
         arguments = arguments[1:] if bf16 else arguments
-        evaluate(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4:], bf16)
+        gap = 5
+        if arguments[0] == "--gap":
+            gap, arguments = int(arguments[1]), arguments[2:]
+        evaluate(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4:], bf16, gap)
     elif mode == "compare-depth":
         compare_depth(arguments[0], arguments[1], arguments[2], arguments[3:])
     else:
