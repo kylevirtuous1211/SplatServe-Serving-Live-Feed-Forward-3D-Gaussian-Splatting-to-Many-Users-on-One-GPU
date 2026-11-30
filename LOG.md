@@ -1490,6 +1490,95 @@ The configuration carried forward is OptD with `--pinned-inputs`, and `--stream 
 
 ---
 
+## G23 - A smaller Depth Anything V2 raises 1 Hz capacity from 15 to 20 (ViT-B) or 23 (ViT-S) at the same mean DAVIS PSNR; ViT-B moves fewer than 2% of windows by more than 0.5 dB, ViT-S 6.8%
+
+**Question.**
+Issue #6, step 1: a new knob for the per-user quality table.
+With pinned frames (G22) the depth model is 25.6 ms of a 60 ms update.
+How much faster is an update with Depth Anything V2 ViT-B or ViT-S instead of the released ViT-L, what does it cost in the authors' DAVIS 2017 val PSNR, and how many users does each serve at 1 Hz?
+Registered in plan mode, approved 2026-11-30.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (aa424ba), as approved in plan mode; the header lists what was known when it was written (G16-G22; the user's own pre-G19 numbers from outside this repository, at a locked clock and with the user's own PSNR) and a dry run and a smoke run before it.
+- `bench/capacity.py --depth-model vitl|vitb|vits` (aa424ba) builds StreamSplat's `DepthAnythingWrapper` with that size; `davis_eval.py depth --model` and `davis_bear.depth` make the DAVIS depth maps with it. The weights are the official Hugging Face files, added to `reproduce.sh` with their sha256 (Base CC BY-NC 4.0, Small Apache 2.0). StreamSplat was trained with ViT-L depth: ViT-B and ViT-S are inference-time swaps the model never saw.
+- Three arms, all G22's configuration (OptD with `--pinned-inputs`): `vitl` (the matched control), `vitb`, `vits`.
+- Bug checks, exit 3 on failure: ViT-L bf16 depth maps of judo made twice are byte-equal; every timed run's ready lines carry its arm's depth model; ViT-B's and ViT-S's maps differ from ViT-L's (positive control).
+- Step 0: N = batch = 1 back to back, arms interleaved, 2 repeats.
+- Step 1, quality (G16's protocol): bf16 depth maps of the 30 val sequences (1,999 frames) with each model; `eval --bf16` on all 1,849 val windows with each model's maps; `psnr_given` and `psnr_novel` paired per window against `vitl`; each model's maps against ViT-L's in levels of 0..255.
+- Step 2: G16's 1 Hz protocol, N in 14..24 and 26, arms interleaved per N and repeat, 2 repeats, G2's stopping rule per arm.
+- Run 2026-11-30 02:04-04:20Z at aa424ba (every `meta.json`), default clocks; 56 timed runs, none redone or aborted, `foreign_procs` empty in all.
+- The DAVIS frames are a local copy linked at `third_party/data/davis/DAVIS` (30 val sequences, 1,999 frames, as G16's).
+
+**Command.**
+```
+bash experiments/capacity/run_G23_depth-model-size.sh           # bug checks, step 0, quality, sweep; resumable
+bash experiments/capacity/run_G23_depth-model-size.sh metrics   # re-derives outputs/capacity/G23/metrics.json and prints the numbers below
+```
+
+**Result.**
+The bug checks passed: judo's ViT-L maps were byte-equal across two runs; every run's ready lines carried its arm; ViT-B's and ViT-S's maps differ from ViT-L's.
+
+Step 0, back to back (r1, r2):
+
+| arm | updates/s | service p50 (ms) | depth stage p50 (ms, upload included) |
+|---|---|---|---|
+| `vitl` | 16.73, 16.58 | 59.7, 59.8 | 25.7, 25.8 |
+| `vitb` | 21.30, 21.21 (1.276x) | 46.5, 47.0 | 12.8, 13.0 (0.50x) |
+| `vits` | 24.52, 24.67 (1.477x) | 40.3, 40.2 | 6.4, 6.3 (0.246x) |
+
+Quality on the 1,849 val windows in 30 sequences (`vitl`: `psnr_given` 37.568, `psnr_novel` 23.749 dB, equal to G16's 37.568 and 23.749):
+
+| arm | `psnr_given`: mean; change against `vitl` (mean; per window min to max; windows dropping > 0.5 dB) | `psnr_novel`: same columns | depth maps against ViT-L's: mean abs levels; equal pixels |
+|---|---|---|---|
+| `vitb` | 37.593; +0.026; -0.89 to +1.05; 0.3% | 23.748; -0.001; -2.86 to +4.76; 1.9% (36 windows) | 5.2; 17% |
+| `vits` | 37.605; +0.037; -0.97 to +1.67; 1.0% | 23.726; -0.022; -3.63 to +5.40; 6.8% (125 windows) | 8.5; 12% |
+
+- Per sequence, `vitb`'s mean `psnr_novel` change is within -0.08 to +0.20 dB in all 30; `vits`'s within -0.22 (india) to +0.22 dB (camel), with 4 sequences below -0.1 (india -0.22, shooting -0.15, car-shadow -0.13, gold-fish -0.11).
+  The windows dropping > 0.5 dB are spread over sequences (`vits`: cows 24, camel 18, india 17, bike-packing 9, of 125), and windows also gain > 0.5 dB (`vits` 77, `vitb` 57, against 125 and 36 dropping): the smaller models move individual windows both ways more than they move the mean.
+
+The sweep (worst user's p95 in s; service and depth stage p50 in ms, mean of the repeats):
+
+| N | `vitl` | `vitb` | `vits` |
+|---|---|---|---|
+| 14 | 2/2; 0.064, 0.064; 61.1; 27.0 | 2/2; 0.046, 0.046; 45.0; 12.3 | 2/2; 0.040, 0.040; 39.2; 6.5 |
+| 15 | 2/2; 0.066, 0.066; 62.9; 27.7 | 2/2; 0.047, 0.047; 45.5; 12.6 | 2/2; 0.040, 0.040; 39.3; 6.5 |
+| 16 | 0/2; 1.59, 1.61 (59/60); 63.9; 28.3 | 2/2; 0.048, 0.049; 46.1; 12.9 | 2/2; 0.041, 0.043; 39.7; 6.6 |
+| 17 | 0/2; 5.07, 5.06; 64.0; 28.3 | 2/2; 0.050, 0.050; 47.4; 14.0 | 2/2; 0.042, 0.042; 40.2; 6.8 |
+| 18 | not run | 2/2; 0.050, 0.050; 48.0; 14.2 | 2/2; 0.042, 0.042; 40.7; 7.2 |
+| 19 | | 2/2; 0.051, 0.051; 49.0; 14.4 | 2/2; 0.043, 0.043; 41.3; 7.4 |
+| 20 | | 2/2; 0.222, 0.319; 49.5; 14.3 | 2/2; 0.044, 0.043; 41.7; 7.4 |
+| 21 | | 0/2; 2.96, 3.02 (57/60); 49.8; 14.3 | 2/2; 0.044, 0.044; 42.3; 7.4 |
+| 22 | | 0/2; 5.43, 5.52; 49.7; 14.3 | 2/2; 0.045, 0.045; 43.2; 7.5 |
+| 23 | | not run | 2/2; 0.835, 0.950; 43.9; 7.4 |
+| 24 | | | 0/2; 3.22, 3.10 (57/60); 43.8; 7.4 |
+| 26 | | | 0/2; 7.36, 7.46; 43.8; 7.4 |
+
+- **Capacity: `vitl` 15, `vitb` 20, `vits` 23** (both repeats; none at the grid's edge, no gap next to any).
+  Each is 0.90, 0.94 and 0.94 of its arm's back-to-back rate (16.66, 21.26, 24.60 updates/s).
+- Below capacity the worst p95 is 0.064-0.066 s (`vitl`), 0.046-0.051 s (`vitb`), 0.040-0.045 s (`vits`).
+- Whole-GPU memory: `vitl` 4,854-4,972 MiB, `vitb` 3,334-3,550, `vits` 2,804-3,048 at the N each ran.
+
+**Null.**
+The matched control `vitl`, G22's configuration on the same code, interleaved at every step: back to back 16.66 updates/s against G22's `pinned` 16.64, capacity 15 as G22's, and DAVIS val PSNR equal to G16's to 3 decimals (37.568, 23.749).
+
+**Against the predictions registered in the runner header.**
+- P1 step 0 `vitl` 15.8-17.2, `vitb` 1.20-1.45x, `vits` 1.35-1.75x, refuted if `vits` <= `vitb` or `vitb` < 1.10x: **holds** (16.66; 1.276x; 1.477x).
+- P2 depth stage `vitb` 0.40-0.65x, `vits` 0.15-0.40x: **holds** (0.50x; 0.246x).
+- P3 mean change -0.15 to +0.10 dB and <= 3% of windows dropping > 0.5 dB, refuted if a mean drops > 0.3 dB or > 5% of windows drop > 0.5 dB: **holds for `vitb`** (+0.026, -0.001 dB; 0.3%, 1.9%); **refuted for `vits`** by `psnr_novel`'s windows (6.8% drop > 0.5 dB), though its means hold (+0.037, -0.022 dB).
+- P4 depth maps `vitb` <= 8 levels, `vits` <= 12: **holds** (5.2, 8.5).
+- P5 capacity `vitl` 15-16, `vitb` 17-20, `vits` 20-24, refuted if `vitb` <= `vitl` or `vits` <= `vitb`: **holds** (15, 20, 23).
+- P6 capacity 0.86-0.96x the step-0 rate: **holds** (0.90, 0.94, 0.94).
+
+**Cost.**
+About 2 h 20 min wall clock: the bug checks before 02:04Z, step 0 02:04-02:10Z, depth maps 02:10-02:16Z, evaluations 02:16-02:49Z, sweep 02:49-04:20Z; 56 timed runs, none redone; the lab's own GPU, no charge.
+
+**What it overturns.**
+- The report's capacity of 14 at its quality: at the same mean DAVIS PSNR (within 0.03 dB), ViT-B serves 20 users and ViT-S 23; the depth model, not the StreamSplat model, was the cheapest place to cut.
+- The registration's claim that ViT-S changes few windows: it moves 6.8% of the novel-frame windows down by more than 0.5 dB (and 4.2% up); ViT-B moves 1.9% down (3.1% up). For a per-user allocator, `vitb` is the safe step and `vits` the fast one whose per-scene effect varies.
+- Same-view PSNR cannot see geometry: ViT-S's depth maps differ from ViT-L's by 8.5 levels on average; how much the reconstructed geometry moves was not measured here.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
@@ -1515,4 +1604,5 @@ The configuration carried forward is OptD with `--pinned-inputs`, and `--stream 
 | The 1 Hz capacity is the largest N below the server's back-to-back throughput (G15's reading; G16 P6) | G16 | `fast` fails at 11 below its 11.64 updates/s (57/60 updates, p95 3.6 s) and `depthbf16` passes 15 below 15.71 in 1 of 2 repeats: capacity 10 and 14, one grid step below the rule in both arms, inside P6's tolerance; N passed up to about 0.89 of the rate. |
 | `reproduce.sh` builds both images from a fresh public clone (G17 P2) | G17 | The TeX image's `tlmgr install` failed on a CTAN mirror; 208f59f ships the two `.sty` files instead; rerun as G18. |
 | Removing the host waits gives 1.02x at batch 4 (G13 title and table) | G17 | A rounding error: the ratio of the means is 1.0147, so 1.01x, as G13's "+1.5%" says. |
+| ViT-S depth moves <= 5% of DAVIS val windows' novel-frame PSNR down by more than 0.5 dB (G23 P3) | G23 | 6.8% (125 of 1,849) drop and 4.2% (77) gain; the mean change is -0.022 dB and ViT-B's share is 1.9%. |
 | Streaming every update in `q8` costs at most one user of capacity (G20 P5) | G20 | `off` 15, `q8` 13 (`fp16` and `fp32` 13 too): from N = 14 every streaming arm's service is 71 ms against 64-65, in every format, with 1.5-2.2 ms of it serialization. |
