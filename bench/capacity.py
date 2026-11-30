@@ -409,7 +409,9 @@ def serve(args):
       --latest-wins: when a user is served, the keyframes released before its newest one are dropped unserved
                      and the update takes the newest one, paired with the last served keyframe."""
     import torch
-    outs = [open(Path(args.out, f"user{rank}.jsonl"), "w") for rank in range(args.n)]
+    servers, index = getattr(args, "servers", 1), getattr(args, "server_index", 0)
+    own = [rank for rank in range(args.n) if rank % servers == index]  # G26: this server's users (all when one server)
+    outs = {rank: open(Path(args.out, f"user{rank}.jsonl"), "w") for rank in own}
     admission, latest_wins = getattr(args, "admission", False), getattr(args, "latest_wins", False)
     stream = getattr(args, "stream", "off")
     if stream != "off":
@@ -421,13 +423,13 @@ def serve(args):
 
     try:
         step, weight_bytes = setup_streamsplat_server(args)
-        for first in range(0, args.n, args.batch):  # every user's first keyframe
-            step(list(range(first, min(first + args.batch, args.n))))
+        for first in range(0, len(own), args.batch):  # every user's first keyframe
+            step(own[first:first + args.batch])
         warm_services = []
         for _ in range(args.warmup):  # every batch size the run can form
-            for size in range(1, min(args.batch, args.n) + 1):
+            for size in range(1, min(args.batch, len(own)) + 1):
                 start = time.time()
-                _, warm_gs = step(list(range(size)))
+                _, warm_gs = step(own[:size])
                 if size == 1:
                     warm_services.append(time.time() - start)
                 if stream != "off":  # the encoder's first calls allocate
@@ -435,22 +437,22 @@ def serve(args):
         service_estimate = percentile(warm_services, .5)
         streamer = Streamer(args.n, args.stream_port, args.out, args.record_users) if stream != "off" else None
         torch.cuda.reset_peak_memory_stats()
-        for rank in range(args.n):
+        for rank in own:
             emit(rank, event="ready", weight_bytes=weight_bytes, reserved=torch.cuda.memory_reserved(),
                  python_optimize=not __debug__,  # true under -O (--nosync)
                  depth_bf16=getattr(args, "depth_bf16", False),  # what the server itself received
                  admission=admission, latest_wins=latest_wins, stream=stream,
                  pinned_inputs=getattr(args, "pinned_inputs", False), depth_model=user_plan(args)[rank][0],
-                 period=user_plan(args)[rank][1])
-        Path(args.barrier, "ready.0").touch()
+                 period=user_plan(args)[rank][1], servers=servers, server_index=index)
+        Path(args.barrier, f"ready.{index}").touch()
         go = Path(args.barrier, "go")
         while not go.exists():
             time.sleep(0.01)
         periods = [period for _, period in user_plan(args)]  # G25: each user's own keyframe period
         origin = [float(go.read_text()) + rank / args.n * periods[rank] for rank in range(args.n)]  # as user's t0
         done = [0] * args.n
-        active = set(range(args.n))
-        undecided, admitted = set(range(args.n)) if admission else set(), set()
+        active = set(own)
+        undecided, admitted = set(own) if admission else set(), set()
         last = [math.ceil(args.duration / period) - 1 if period else None for period in periods]  # each user's last keyframe
         if args.max_updates:
             last = [args.max_updates - 1 if value is None else min(value, args.max_updates - 1) for value in last]
@@ -504,7 +506,7 @@ def serve(args):
                      **sent.get(rank, {}))
                 done[rank] += 1
         if latest_wins:  # a keyframe still waiting when its user's schedule ends is dropped, not left uncounted
-            for rank in range(args.n):
+            for rank in own:
                 if not admission or rank in admitted:
                     for j in range(done[rank], last[rank] + 1):
                         emit(rank, event="drop", j=j, release=origin[rank] + j * periods[rank], at_end=True)
@@ -513,7 +515,7 @@ def serve(args):
     except (torch.cuda.OutOfMemoryError, RuntimeError) as error:
         if "out of memory" not in str(error).lower():
             raise
-        for rank in range(args.n):
+        for rank in own:
             emit(rank, event="oom", msg=str(error)[:300])
         sys.exit(3)
 
@@ -665,7 +667,8 @@ def summarise(run, args, procs, t_go):
     return {"n": args.n, "k": args.k, "period": args.period, "mps": args.mps,
             **({"batch": args.batch, "cache": args.cache, "bf16": args.bf16, "nosync": args.nosync, "checkpointing": args.checkpointing, "graphs": args.graphs, "depth_bf16": args.depth_bf16,
                 "admission": args.admission, "admission_margin": args.admission_margin, "latest_wins": args.latest_wins,
-                "stream": args.stream, "pinned_inputs": args.pinned_inputs, "depth_model": args.depth_model} if args.batch else {}),
+                "stream": args.stream, "pinned_inputs": args.pinned_inputs, "depth_model": args.depth_model,
+                "servers": args.servers} if args.batch else {}),
             "slo": args.slo, "expected": max(expected_of), "rejected": sum(entry["rejected"] for entry in users),
             **({"plan": [{"depth_model": name, "period": period} for name, period in plan]} if getattr(args, "plan", None) else {}),
             "all_meet_slo": all(entry["meets_slo"] for entry in users if not entry["rejected"]), "users": users,
@@ -707,8 +710,8 @@ def sweep(args):
                  "--latest-wins" if args.latest_wins else "--no-latest-wins",
                  "--stream", args.stream, "--stream-port", args.stream_port, "--record-users", args.record_users,
                  "--pinned-inputs" if args.pinned_inputs else "--no-pinned-inputs", "--depth-model", args.depth_model,
-                 *(["--plan", args.plan] if args.plan else [])]
-    workers = 1 if args.batch else args.n
+                 *(["--plan", args.plan] if args.plan else []), "--servers", args.servers]
+    workers = args.servers if args.batch else args.n  # G26: --servers server processes, or a process per user
     containers = [f"capacity-{os.getpid()}-{rank}" for rank in range(workers)] if args.model == "streamsplat" else []
 
     def launcher(rank):
@@ -725,9 +728,11 @@ def sweep(args):
                 *[part for mount in mounts for part in ("-v", mount)], STREAMSPLAT_IMAGE, "python",
                 *(["-O"] if args.nosync else [])]  # -O drops the static head's isnan asserts, each a host wait
 
-    if args.batch:  # one server for all users; it writes every user{rank}.jsonl and ready.0
-        procs = [subprocess.Popen([*launcher(0), __file__, "server", "--out", str(run), *map(str, forwarded)], env=env,
-                                  stdout=open(run / "server.log", "w"), stderr=subprocess.STDOUT)]
+    if args.batch:  # --servers servers (default one); server i writes user{rank}.jsonl of rank % servers == i, and ready.i
+        procs = [subprocess.Popen([*launcher(index), __file__, "server", "--out", str(run), *map(str, forwarded),
+                                   "--server-index", str(index)], env=env,
+                                  stdout=open(run / ("server.log" if args.servers == 1 else f"server{index}.log"), "w"),
+                                  stderr=subprocess.STDOUT) for index in range(args.servers)]
     else:
         procs = [subprocess.Popen([*launcher(rank), __file__, "user", "--rank", str(rank), "--out", str(run / f"user{rank}.jsonl"),
                                    *map(str, forwarded)], env=env, stdout=open(run / f"user{rank}.log", "w"),
@@ -818,6 +823,9 @@ def main():
                         help="with --batch --cache: keep the clip's frames in page-locked memory and upload them by DMA (G22)")
     parser.add_argument("--depth-model", choices=["vitl", "vitb", "vits"], default="vitl",
                         help="streamsplat: the Depth Anything V2 size (G23); the released config uses vitl")
+    parser.add_argument("--servers", type=int, default=1,
+                        help="with --batch: this many server processes, server i serving users rank % servers == i (G26)")
+    parser.add_argument("--server-index", type=int, default=0)
     parser.add_argument("--plan", help="with --batch 1 --cache: a JSON list, one {depth_model, period} per user (G25)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--run-dir")
@@ -845,6 +853,8 @@ def main():
         parser.error("--admission and --latest-wins need --batch")
     if args.pinned_inputs and not (args.batch and args.cache):
         parser.error("--pinned-inputs needs --batch and --cache")
+    if args.servers > 1 and not (args.batch and not args.admission and not args.plan and args.stream == "off"):
+        parser.error("--servers > 1 needs --batch and no --admission, --plan or --stream")
     if args.plan and not (args.batch == 1 and args.cache and not args.admission):
         parser.error("--plan needs --batch 1 --cache and no --admission")
     if args.stream != "off" and not args.batch:
