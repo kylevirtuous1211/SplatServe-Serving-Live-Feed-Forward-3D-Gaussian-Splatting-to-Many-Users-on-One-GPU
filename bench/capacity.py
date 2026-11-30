@@ -520,6 +520,98 @@ def serve(args):
         sys.exit(3)
 
 
+def serve_elastic(args):
+    """G27: users join over time and the server re-plans each user's keyframe period at every join.
+    --elastic: the allocator's cells for one depth model (bench/allocator.py profile); --floors: one quality floor per
+    rank; user r joins at go + r * --join-every and, if admitted, is released every its current period until it
+    leaves, --lifetime s after joining (0: at go + --duration). At each join bench/allocator.py elastic() admits or
+    rejects the newcomer (every admitted user at its floor configuration must fit 0.89 GPU s per s), and at each join
+    and leave, unless --no-upgrade, spends the rest of the budget raising configurations; a user whose configuration
+    changes keeps its last release and takes the new period from it.
+    Logs: admitted/rejected/left, config (gap, period, quality, load) at every change, update as serve's. Batch 1."""
+    import torch
+    import allocator
+    cells = {(cell["model"], cell["gap"]): cell for cell in json.loads(Path(args.elastic).read_text())}
+    floors = dict(enumerate(json.loads(Path(args.floors).read_text())))
+    if len(floors) != args.n or {model for model, _ in cells} != {args.depth_model}:
+        raise ValueError("--floors must list --n floors and --elastic must hold --depth-model's cells only")
+    outs = {rank: open(Path(args.out, f"user{rank}.jsonl"), "w") for rank in range(args.n)}
+
+    def emit(rank, **fields):
+        outs[rank].write(json.dumps({"rank": rank, "pid": os.getpid(), "t": time.time(), **fields}) + "\n")
+        outs[rank].flush()
+
+    try:
+        step, weight_bytes = setup_streamsplat_server(args)
+        for rank in range(args.n):  # every user's first keyframe
+            step([rank])
+        for _ in range(args.warmup):
+            step([0])
+        torch.cuda.reset_peak_memory_stats()
+        for rank in range(args.n):
+            emit(rank, event="ready", weight_bytes=weight_bytes, reserved=torch.cuda.memory_reserved(), elastic=True,
+                 upgrade=args.upgrade, floor=floors[rank], depth_model=args.depth_model, python_optimize=not __debug__)
+        Path(args.barrier, "ready.0").touch()
+        go = Path(args.barrier, "go")
+        while not go.exists():
+            time.sleep(0.01)
+        t0 = float(go.read_text())
+        join = [t0 + rank * args.join_every for rank in range(args.n)]
+        end_time = t0 + args.duration
+        leave = [min(join[rank] + args.lifetime, end_time) if args.lifetime else end_time for rank in range(args.n)]
+        events = sorted([(join[rank], 1, rank) for rank in range(args.n)]  # a leave only if it comes before the end
+                        + [(leave[rank], 0, rank) for rank in range(args.n) if leave[rank] < end_time])
+        admitted, config, next_release, last_release, count = set(), {}, {}, {}, {}
+        while True:
+            now = time.time()
+            while events and events[0][0] <= now:
+                _, joining, who = events.pop(0)
+                if joining:
+                    accepted, plan, load = allocator.elastic(cells, floors, admitted, who, upgrade=args.upgrade)
+                    if accepted:
+                        admitted.add(who)
+                        next_release[who], count[who] = join[who], 0
+                    emit(who, event="admitted" if accepted else "rejected", join=join[who], load=load)
+                elif who in admitted:
+                    admitted.discard(who)  # no release from now on; what was served stays served
+                    config.pop(who, None)
+                    accepted, plan, load = allocator.elastic(cells, floors, admitted, None, upgrade=args.upgrade)
+                    emit(who, event="left", at=now, load=load)
+                else:
+                    continue
+                for rank, key in sorted(plan.items()):
+                    if config.get(rank) != key:
+                        config[rank] = key
+                        if rank in last_release:
+                            next_release[rank] = last_release[rank] + cells[key]["period"]
+                        emit(rank, event="config", at=now, gap=key[1], period=cells[key]["period"],
+                             quality=cells[key]["quality"], load=load)
+            active = [rank for rank in admitted if next_release[rank] < leave[rank]]
+            if not active and not events:
+                break
+            due = sorted((rank for rank in active if next_release[rank] <= now), key=lambda rank: next_release[rank])
+            if not due:
+                wake = min([next_release[rank] for rank in active] + ([events[0][0]] if events else []))
+                time.sleep(max(0.0, wake - time.time()))
+                continue
+            rank = due[0]
+            start = time.time()
+            fields, _ = step([rank])
+            end = time.time()
+            released = next_release[rank]
+            emit(rank, event="update", j=count[rank], release=released, start=start, end=end, latency=end - released,
+                 service=end - start, batch=1, gap=config[rank][1], peak_alloc=torch.cuda.max_memory_allocated(),
+                 reserved=torch.cuda.memory_reserved(), **fields)
+            last_release[rank], count[rank] = released, count[rank] + 1
+            next_release[rank] = released + cells[config[rank]]["period"]
+    except (torch.cuda.OutOfMemoryError, RuntimeError) as error:
+        if "out of memory" not in str(error).lower():
+            raise
+        for rank in range(args.n):
+            emit(rank, event="oom", msg=str(error)[:300])
+        sys.exit(3)
+
+
 def user(args):
     import torch
     out = open(args.out, "w")
@@ -600,6 +692,9 @@ def percentile(values, q):
 def summarise(run, args, procs, t_go):
     plan = user_plan(args)
     expected_of = [args.max_updates or math.ceil(args.duration / period) for _, period in plan]  # G25: per user
+    elastic = bool(getattr(args, "elastic", None))
+    if elastic:  # G27: no fixed count; every release up to the end is served before the server stops
+        expected_of = [0] * args.n
     expected = max(expected_of)
     users = []
     streamed = getattr(args, "stream", "off") != "off"
@@ -613,6 +708,12 @@ def summarise(run, args, procs, t_go):
         latency, service = [row["latency"] for row in updates], [row["service"] for row in updates]
         oom = any(row["event"] == "oom" for row in rows)
         rejected = any(row["event"] == "rejected" for row in rows)
+        quality_mean, configs = None, [row for row in rows if row["event"] == "config"]
+        if elastic and configs and t_go:  # G27: the table's quality, weighted by the time each configuration held
+            stop = next((row["at"] for row in rows if row["event"] == "left"), t_go + args.duration)
+            spans = [(row["at"], nxt["at"] if nxt else stop, row["quality"]) for row, nxt in zip(configs, configs[1:] + [None])]
+            spans = [(max(a, configs[0]["at"]), min(b, stop), q) for a, b, q in spans if min(b, stop) > a]
+            quality_mean = sum((b - a) * q for a, b, q in spans) / sum(b - a for a, b, _ in spans) if spans else None
         # --stream (G20): delivery = the viewer's receive time; the SLO then holds on delivery, not on the server's end
         received = {row["keyframe"]: row for row in recv if row["rank"] == rank}
         delivery = [received[row["j"]]["recv"] - row["release"] for row in updates if row["j"] in received]
@@ -634,6 +735,9 @@ def summarise(run, args, procs, t_go):
         # the PID the user process reports itself: under docker --pid=host that is its host PID, not the client's
         users.append({"rank": rank, "pid": rows[0]["pid"] if rows else proc.pid, "rc": proc.returncode, "oom": oom,
                       "updates": len(updates), "expected": expected, "rejected": rejected, "dropped": dropped,
+                      **({"quality_time_mean": quality_mean, "reconfigurations": max(len(configs) - 1, 0),
+                          "join": next((row["join"] for row in rows if row["event"] in ("admitted", "rejected")), None)}
+                         if elastic else {}),
                       "age_mean": sum(ages) / len(ages) if ages else None, "age_p95": percentile(ages, .95),
                       "lat_p50": percentile(latency, .5), "lat_p95": percentile(latency, .95),
                       "svc_p50": percentile(service, .5), "svc_p95": percentile(service, .95),
@@ -668,7 +772,8 @@ def summarise(run, args, procs, t_go):
             **({"batch": args.batch, "cache": args.cache, "bf16": args.bf16, "nosync": args.nosync, "checkpointing": args.checkpointing, "graphs": args.graphs, "depth_bf16": args.depth_bf16,
                 "admission": args.admission, "admission_margin": args.admission_margin, "latest_wins": args.latest_wins,
                 "stream": args.stream, "pinned_inputs": args.pinned_inputs, "depth_model": args.depth_model,
-                "servers": args.servers} if args.batch else {}),
+                "servers": args.servers, "elastic": bool(args.elastic), "upgrade": args.upgrade,
+                "join_every": args.join_every, "lifetime": args.lifetime} if args.batch else {}),
             "slo": args.slo, "expected": max(expected_of), "rejected": sum(entry["rejected"] for entry in users),
             **({"plan": [{"depth_model": name, "period": period} for name, period in plan]} if getattr(args, "plan", None) else {}),
             "all_meet_slo": all(entry["meets_slo"] for entry in users if not entry["rejected"]), "users": users,
@@ -695,6 +800,10 @@ def sweep(args):
         env.update(CUDA_MPS_PIPE_DIRECTORY=str(pipe), CUDA_MPS_LOG_DIRECTORY=str(run / "mps/log"))
         (run / "mps/log").mkdir(parents=True)
         subprocess.run(["nvidia-cuda-mps-control", "-d"], env=env, check=True)
+    if args.elastic:  # G27: the cells and the floors travel with the run
+        shutil.copy(args.elastic, run / "cells.json")
+        shutil.copy(args.floors, run / "floors.json")
+        args.elastic, args.floors = str(run / "cells.json"), str(run / "floors.json")
     if args.plan:  # G25: the plan travels with the run, where the server's container can read it
         shutil.copy(args.plan, run / "plan.json")
         args.plan = str(run / "plan.json")
@@ -710,7 +819,9 @@ def sweep(args):
                  "--latest-wins" if args.latest_wins else "--no-latest-wins",
                  "--stream", args.stream, "--stream-port", args.stream_port, "--record-users", args.record_users,
                  "--pinned-inputs" if args.pinned_inputs else "--no-pinned-inputs", "--depth-model", args.depth_model,
-                 *(["--plan", args.plan] if args.plan else []), "--servers", args.servers]
+                 *(["--plan", args.plan] if args.plan else []), "--servers", args.servers,
+                 *(["--elastic", args.elastic, "--floors", args.floors, "--join-every", args.join_every,
+                    "--upgrade" if args.upgrade else "--no-upgrade", "--lifetime", args.lifetime] if args.elastic else [])]
     workers = args.servers if args.batch else args.n  # G26: --servers server processes, or a process per user
     containers = [f"capacity-{os.getpid()}-{rank}" for rank in range(workers)] if args.model == "streamsplat" else []
 
@@ -823,6 +934,12 @@ def main():
                         help="with --batch --cache: keep the clip's frames in page-locked memory and upload them by DMA (G22)")
     parser.add_argument("--depth-model", choices=["vitl", "vitb", "vits"], default="vitl",
                         help="streamsplat: the Depth Anything V2 size (G23); the released config uses vitl")
+    parser.add_argument("--elastic", help="with --batch 1 --cache: one depth model's allocator cells; users join over time (G27)")
+    parser.add_argument("--floors", help="with --elastic: a JSON list of quality floors, one per user")
+    parser.add_argument("--join-every", type=float, default=4.0, help="with --elastic: seconds between joins")
+    parser.add_argument("--lifetime", type=float, default=0.0, help="with --elastic: seconds a user stays; 0 = to the end")
+    parser.add_argument("--upgrade", action=argparse.BooleanOptionalAction, default=True,
+                        help="with --elastic: spend the budget left above the floors on higher keyframe rates")
     parser.add_argument("--servers", type=int, default=1,
                         help="with --batch: this many server processes, server i serving users rank % servers == i (G26)")
     parser.add_argument("--server-index", type=int, default=0)
@@ -853,6 +970,9 @@ def main():
         parser.error("--admission and --latest-wins need --batch")
     if args.pinned_inputs and not (args.batch and args.cache):
         parser.error("--pinned-inputs needs --batch and --cache")
+    if args.elastic and not (args.batch == 1 and args.cache and args.floors and not args.admission and not args.plan
+                             and not args.latest_wins and args.stream == "off" and args.servers == 1):
+        parser.error("--elastic needs --batch 1 --cache --floors and none of --admission, --plan, --latest-wins, --stream, --servers")
     if args.servers > 1 and not (args.batch and not args.admission and not args.plan and args.stream == "off"):
         parser.error("--servers > 1 needs --batch and no --admission, --plan or --stream")
     if args.plan and not (args.batch == 1 and args.cache and not args.admission):
@@ -861,7 +981,7 @@ def main():
         parser.error("--stream needs --batch")
     if (args.admission or args.latest_wins) and args.period == 0:
         parser.error("--admission and --latest-wins need --period > 0")
-    {"user": user, "server": serve, "sweep": sweep}[args.mode](args)
+    {"user": user, "server": serve_elastic if args.elastic else serve, "sweep": sweep}[args.mode](args)
 
 
 if __name__ == "__main__":
