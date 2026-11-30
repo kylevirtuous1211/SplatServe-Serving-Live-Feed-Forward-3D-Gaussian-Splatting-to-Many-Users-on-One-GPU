@@ -1237,6 +1237,416 @@ python3 -c 'import json; m=json.load(open("outputs/reproduce/G18/metrics.json"))
 
 ---
 
+## G19 - Past capacity, admission control keeps every admitted user within the SLO at up to 24 offered users (12-14 admitted, worst p95 0.07-0.42 s), latest-wins bounds the latency at about 1.05 s by dropping up to 37% of keyframes, and FIFO's p95 grows to 22.7 s
+
+**Question.**
+Issue #4. Past capacity, G16's server (FIFO, OptD) queues without bound (p95 3.6-8.5 s at N = 16 and 17).
+Do admission control and latest-wins keep the users the server serves within the SLO, and what do they cost in rejected users, dropped keyframes and freshness?
+Registered in plan mode, approved 2026-11-29.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (4bab1a8), as approved in plan mode; the header lists what was known when it was written (G16; a queueing simulation of the four arms, not a result) and the policy check and dry run that came before it.
+- `bench/capacity.py` `serve()` gains two switches (4bab1a8); with neither it is G16's loop:
+  - `--admission`: a user joins at its first release and is admitted only if (admitted + 1) / period <= `--admission-margin` (0.89, G16's capacity boundary) x the throughput the server measures (the median warm-up update, then an EWMA of each update's service); a rejected user stays out for the run.
+  - `--latest-wins`: a served user gets its newest released keyframe; the older unserved ones are dropped, and the update pairs the newest with the last served keyframe. Keyframes still waiting when the schedule ends are dropped too, so every keyframe is served or dropped once.
+- `summarise()`: a dropped keyframe counts as handled (served + dropped >= expected); a rejected user has no SLO; new per-user fields `rejected`, `dropped`, `age_mean`, `age_p95` (freshness: the age of the newest keyframe whose update has finished, sampled every 0.05 s from 5 s after the user's first release to the end of its schedule).
+- Four arms, all G16's OptD server (`--batch 1 --cache --bf16 --nosync --no-checkpointing --graphs --depth-bf16`, compile off): `fifo` (no switch, the matched control), `admission`, `latest` (`--latest-wins`), `both`.
+- Bug checks, exit 3 on failure: `probes/serve_policy_check.py` (no GPU: `serve()` with a fake 1/15.7 s update for 20 users, every arm; each keyframe served or dropped once, latest-wins serves the newest, the clip advances one frame per keyframe, the admitted users are the first k ranks with k the rule's); every timed run's ready lines carry its arm's switches. The runner refuses to start with locked clocks; G16 ran at the card's default clocks.
+- Step 0: N = batch = 1 back to back (`--period 0 --max-updates 20 --warmup 3`), 2 repeats.
+- Step 1: G16's 1 Hz protocol (period 1 s, phases evenly staggered, 60 s, 3 warm-ups; SLO p95 <= 1.0 s), N in 14 16 18 20 22 24, the four arms interleaved per N and repeat, 2 repeats, every point run (no stopping rule: the question is the overloaded regime). The unit is the run (n = 2 per point); numbers are per repeat.
+- Deviations from the registration, both before or outside any timed number:
+  - 0fe4821: the clock guard read one idle sample, which nvidia-smi's own query lifts (240-1830 MHz at idle), and stopped the first start before any run; it now takes the lowest of 10 samples.
+  - 736aed5: the new keyframe index divided by the period, so the two step-0 runs (`--period 0`) crashed with no update. The fix touches only `--period 0` (and makes the two switches require a period); it was swapped in atomically while the sweep ran, which uses period 1 and so runs the same code before and after. The crashed step-0 runs are in `_redo/`; step 0 was rerun after the sweep.
+- Run 2026-11-29 10:57:38-12:32:23Z on the RTX 6000 Ada, driver 595.91.07, default clocks (idle 240 MHz, max 3105 MHz), image `streamsplat:5d686e9` rebuilt from `docker/streamsplat/Dockerfile` (154 packages, as G17's); 50 runs, the first sweep run at 0fe4821, the rest at 736aed5; `foreign_procs` is empty in every run, none redone or aborted. The runs' `meta.json` record 8bfe781 and 3ad2282, the same trees as 0fe4821 and 736aed5 before the commits were re-authored for the push.
+
+**Command.**
+```
+bash experiments/capacity/run_G19_admission-latest-wins.sh           # policy check, step 0, sweep; resumable
+bash experiments/capacity/run_G19_admission-latest-wins.sh metrics   # re-derives outputs/capacity/G19/metrics.json and prints the table below
+```
+
+**Result.**
+The policy check passed (20 users at 15.7 updates/s: `fifo` handled 189 of 240 keyframes, `admission` admitted 13, `latest` dropped 60 of 240); every run's ready lines carried its arm's switches.
+
+Step 0: 15.75 and 15.47 updates/s (service p50 62.3 and 61.7 ms, depth 28.2 and 27.2 ms), mean 15.61, 0.6% below G16's 15.71.
+
+The sweep, per repeat (r1, r2); p95 and age over the served (admitted) users:
+
+| N | arm | pass | admitted / rejected | worst p95 (s) | dropped share | mean age (s) | updates/s |
+|---|---|---|---|---|---|---|---|
+| 14 | `fifo` | 2/2 | 14, 14 / 0, 0 | 0.073, 0.076 | 0 | 0.57, 0.57 | 14.0, 14.0 |
+| | `admission` | 2/2 | 14, 13 / 0, 1 | 0.076, 0.072 | 0 | 0.57, 0.57 | 14.0, 13.0 |
+| | `latest` | 2/2 | 14, 14 / 0, 0 | 0.074, 0.073 | 0 | 0.57, 0.57 | 14.0, 14.0 |
+| | `both` | 2/2 | 13, 14 / 1, 0 | 0.073, 0.079 | 0 | 0.57, 0.58 | 13.0, 14.0 |
+| 16 | `fifo` | 0/2 | 16, 16 / 0, 0 | 3.42, 4.22 | 0 | 2.30, 2.82 | 15.1, 14.9 |
+| | `admission` | 2/2 | 13, 14 / 3, 2 | 0.129, 0.141 | 0 | 0.58, 0.59 | 13.0, 14.0 |
+| | `latest` | 0/2 | 16, 16 / 0, 0 | 1.044, 1.027 | 0.050, 0.050 | 1.07, 1.10 | 15.0, 15.1 |
+| | `both` | 2/2 | 13, 13 / 3, 3 | 0.139, 0.166 | 0 | 0.59, 0.59 | 13.0, 13.0 |
+| 18 | `fifo` | 0/2 | 18, 18 / 0, 0 | 10.07, 9.82 | 0 | 6.07, 5.86 | 14.9, 15.0 |
+| | `admission` | 2/2 | 13, 12 / 5, 6 | 0.213, 0.217 | 0 | 0.62, 0.62 | 13.0, 12.0 |
+| | `latest` | 0/2 | 18, 18 / 0, 0 | 1.051, 1.054 | 0.154, 0.158 | 1.18, 1.18 | 15.0, 15.0 |
+| | `both` | 2/2 | 14, 13 / 4, 5 | 0.232, 0.230 | 0 | 0.63, 0.62 | 14.0, 13.0 |
+| 20 | `fifo` | 0/2 | 20, 20 / 0, 0 | 15.00, 14.84 | 0 | 8.77, 8.73 | 14.9, 15.0 |
+| | `admission` | 2/2 | 14, 14 / 6, 6 | 0.295, 0.324 | 0 | 0.67, 0.68 | 14.0, 14.0 |
+| | `latest` | 0/2 | 20, 20 / 0, 0 | 1.055, 1.055 | 0.250, 0.237 | 1.24, 1.23 | 14.8, 15.0 |
+| | `both` | 2/2 | 14, 13 / 6, 7 | 0.316, 0.289 | 0 | 0.67, 0.66 | 14.0, 13.0 |
+| 22 | `fifo` | 0/2 | 22, 22 / 0, 0 | 19.06, 19.05 | 0 | 11.08, 11.10 | 14.8, 14.9 |
+| | `admission` | 2/2 | 13, 13 / 9, 9 | 0.328, 0.316 | 0 | 0.68, 0.68 | 13.0, 13.0 |
+| | `latest` | 0/2 | 22, 22 / 0, 0 | 1.049, 1.051 | 0.317, 0.305 | 1.31, 1.30 | 14.9, 15.1 |
+| | `both` | 2/2 | 13, 13 / 9, 9 | 0.364, 0.321 | 0 | 0.69, 0.68 | 13.0, 13.0 |
+| 24 | `fifo` | 0/2 | 24, 24 / 0, 0 | 22.72, 22.14 | 0 | 13.04, 12.74 | 14.9, 15.0 |
+| | `admission` | 2/2 | 13, 14 / 11, 10 | 0.381, 0.416 | 0 | 0.71, 0.72 | 13.0, 14.0 |
+| | `latest` | 0/2 | 24, 24 / 0, 0 | 1.061, 1.061 | 0.367, 0.367 | 1.37, 1.37 | 15.0, 14.9 |
+| | `both` | 2/2 | 13, 13 / 11, 11 | 0.410, 0.380 | 0 | 0.71, 0.70 | 13.0, 13.0 |
+
+- **FIFO** reproduces G16 at N = 14 (p95 0.073-0.076 s) and N = 16 (3.4-4.2 s against G16's 3.6-4.5 s); past capacity the worst p95 grows about 2.3 s per added user, to 22.7 s at N = 24, and each user gets 37-38 of 60 updates.
+- **Admission** admits 12-14 users at every N; every admitted user meets the SLO at every N.
+  The throughput the server measured at the first join was 14.3-16.2 updates/s, which the 0.89 rule turns into 12-14 users; at N = 14, where G16 and `fifo` serve 14, it rejected one user in 2 of 4 runs (`admission` r2, `both` r1).
+  The worst admitted p95 rises with N, 0.07 s at N = 14 to 0.38-0.42 s at N = 24, although the admitted count does not: the admitted users are the first ranks, whose phases crowd into the first 13/N of each second.
+  The GPU then runs 12-14 updates/s against FIFO's 14.8-15.1.
+- **Latest-wins** admits everyone and keeps the server at FIFO's 14.8-15.1 updates/s; it drops 5% of keyframes at N = 16 and 37% at N = 24.
+  The worst p95 over served keyframes is 1.027-1.061 s at every N >= 16, flat in N (+0.03 s from 16 to 24): a served keyframe is at most about one period old plus one update. So it misses the 1 s SLO by 3-6% at every overloaded N while FIFO misses it by 3-23x.
+- **Both** behaves as admission: no keyframe was dropped in any run, and its worst p95 is within 0.03 s of admission's at every N (mean of the 2 repeats).
+- **Freshness** at N = 24 (mean age of the newest finished keyframe): `fifo` 12.7-13.0 s, `latest` 1.37 s, `admission` 0.71-0.72 s, `both` 0.70-0.71 s; at N = 14 every arm 0.57 s, which 1 Hz keyframes bound from below at about 0.5 s.
+- **Memory**: whole-GPU memory is the same in every arm at equal N (4,854 MiB at N = 14, 5,100 MiB at N = 24).
+- Service p50 under load, at N = 14 and 24: 62.0-65.2 ms in every arm (`fifo` 62.0-63.9 ms at N = 14, 65.0-65.2 at N = 24).
+
+**Null.**
+The matched control `fifo`, G16's loop on the same code and image, interleaved with the other arms at every N and repeat; it reproduces G16 (15.61 against 15.71 updates/s back to back; N = 14 passes, N = 16 at p95 3.4-4.2 s against 3.6-4.5 s).
+
+**Against the predictions registered in the runner header.**
+- P1 step 0 15.0-16.5 updates/s: **holds** (15.75, 15.47).
+- P2 `fifo` passes N = 14 twice and fails every N >= 16, p95 2-7 s at 16 and 18-26 s at 24, refuted if it passes any N >= 16: **holds** (3.42, 4.22; 22.72, 22.14).
+- P3 `admission` admits 12-14 at every N, every admitted user meets the SLO, worst p95 0.06-0.2 s at N = 14-16 and 0.25-0.5 s at 24, refuted if an admitted user misses the SLO or admitted is outside 11-15: **holds** (12-14; all pass; 0.072-0.141 s; 0.381, 0.416 s).
+- P4 `latest` admits all, drops 2-12% at N = 16 and 30-42% at 24, worst p95 0.95-1.15 s at every N >= 16, refuted if p95 > 2 s or it rises > 0.3 s from 16 to 24: **holds** (5.0%; 36.7%; 1.027-1.061 s; +0.03 s).
+- P5 `both` as `admission`, dropped <= 1%, worst p95 within 0.1 s, refuted if dropped > 5%: **holds** (0%; within 0.03 s).
+- P6 mean age at N = 24: `fifo` 9-15 s, `latest` 1.0-1.6 s, `admission` and `both` 0.55-0.85 s, refuted if `latest` > 2 s: **holds** (12.7-13.0, 1.37, 0.70-0.72).
+- P7 whole-GPU memory at equal N within 0.3 GB across arms: **holds** (equal).
+
+**Cost.**
+95 min wall clock (10:57-12:32Z): the policy check about 1.5 min, the sweep about 92 min, step 0 rerun 2 min; 50 timed runs kept, 2 crashed step-0 runs set aside; the lab's own GPU, no charge.
+
+**What it overturns.**
+No earlier entry is refuted.
+The capacity rule of the report (0.89 x the back-to-back rate) works as an online admission rule, but with its margin and the run-to-run spread of the measured rate it admits 12-14 users, so it sometimes rejects the 14th user G16 serves.
+With 1 Hz keyframes, latest-wins alone cannot meet a 1 s p95: its served latency settles at one period plus one update.
+`both` is the configuration carried forward: in this protocol latest-wins never fires once admission holds the load, so it costs nothing here; whether it helps under bursts is #5's question.
+
+---
+
+## G20 - Streaming every update to its user costs 2 users of capacity at 1 Hz (15 to 13) in every format, fp32, fp16 or q8, while q8 is a third of fp32's 6.49 MB and changes keyframe PSNR by 0.005 dB
+
+**Question.**
+Issue #2. Every update's Gaussians stayed on the GPU; the server only recorded times.
+How large is an update on the wire in each format, what does each format cost in image quality, and how much capacity does serializing and sending every update cost at G16's 1 Hz protocol?
+Registered in plan mode, approved 2026-11-29.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (5185f07), as approved in plan mode; the header lists what was known when it was written (G16, G19; the update's fields) and the format check, a 2-update smoke run of step A and a dry run that came before it.
+- Branch `feat/stream-updates` on top of G19's (both change `serve()`).
+- `bench/update_format.py` defines one update as one message, SSU1 (`docs/update-format.md`): magic, a JSON header, then `xyz` [N,2,3], `rot` [N,2,4], `scale` [N,2], `opacity` [N,3], `rgb` [N,3]; `fp32`, `fp16`, or `q8` (per channel `min` and `step`; `xyz` uint16, the rest uint8). The encoder runs on the GPU and copies the payload to the host once.
+- `bench/capacity.py --stream <format>`: after each update the server thread encodes it (its time counts against capacity: the next update waits for it) and hands it to a WebSocket server thread (`websockets` 12.0, already in the image), one connection per user on 127.0.0.1; the viewers (`bench/stream_client.py`) run in the server's container and log each receive time. With `--stream`, the SLO holds on delivery (receive time minus release, p95 <= 1 s, every update delivered). `--record-users K` saves users 0..K-1's updates as `.ssu` files.
+- Four arms, all G16's OptD server (`--batch 1 --cache --bf16 --nosync --no-checkpointing --graphs --depth-bf16`, compile off): `off` (G16's, the matched control), `fp32`, `fp16`, `q8`.
+- Bug checks, exit 3 on failure: `probes/update_format_check.py` (no GPU: round trips within each format's precision, alignment for JavaScript typed arrays, 2 users x 3 updates over the transport, the recorded files equal the bytes sent); every timed run's ready lines carry its arm. G19's policy check still passes on this code.
+- Step A (`experiments/streaming/format_quality.py`): the clip's 63 updates (pairs (i, i+1)), each encoded, decoded and rendered with StreamSplat's renderer at t = 0, 0.5, 1; the unit is the update (n = 63, one clip).
+- Step 0: N = batch = 1 back to back, arms interleaved, 2 repeats. Step 1: G16's 1 Hz protocol, N in 12..16, arms interleaved per N and repeat, 2 repeats, G2's stopping rule per arm; capacity = the largest N where both repeats pass. Step 2: recordings for the viewer (#3, #8), not measurements.
+- Run 2026-11-29 13:14-14:30Z at 5185f07 (every `meta.json`), default clocks, nothing redone or aborted, `foreign_procs` empty in all 44 runs.
+
+**Command.**
+```
+bash experiments/streaming/run_G20_stream-updates.sh           # format check, step A, step 0, sweep, recordings; resumable
+bash experiments/streaming/run_G20_stream-updates.sh metrics   # re-derives outputs/streaming/G20/metrics.json and prints the numbers below
+```
+
+**Result.**
+The format check passed; every run's ready lines carried its arm.
+
+Step A, mean over the 63 updates (fp32's keyframe PSNR against the input frames: 33.67 dB):
+
+| format | bytes | encode (ms) | decode (ms) | PSNR against fp32's render at t = 0, 0.5, 1 (dB); minimum | keyframe PSNR change (dB); worst update |
+|---|---|---|---|---|---|
+| `fp32` | 6,488,584 | 1.90 | 1.19 | - | 0 |
+| `fp16` | 3,244,544 | 1.40 | 3.63 | 55.6, 59.8, 55.6; 53.5 | -0.031; -0.045 |
+| `q8` | 2,065,599 | 1.84 | 5.89 | 63.1, 63.9, 63.1; 60.6 | -0.005; -0.007 |
+
+`q8` is closer to `fp32` than `fp16` is: its positions are 16-bit over each update's own range (a step of about 3e-5), finer than fp16 near 1 (about 5e-4).
+
+Step 0, back to back: `off` 15.62 and 15.51 updates/s; `fp32` 13.93, 13.45 (0.879x); `fp16` 14.29, 14.17 (0.914x); `q8` 13.82, 14.08 (0.896x); serialization p50 1.5-2.9 ms.
+
+The sweep:
+
+| N | `off` pass; worst p95 (s) | `fp32` pass; worst delivery p95 (s) | `fp16` | `q8` | service p50 (ms), `off` / `fp32` / `fp16` / `q8` |
+|---|---|---|---|---|---|
+| 12 | 2/2; 0.070, 0.071 | 2/2; 0.087, 0.084 | 2/2; 0.080, 0.077 | 2/2; 0.078, 0.076 | 59-62 / 60-62 / 60 / 60-62 |
+| 13 | 2/2; 0.071, 0.072 | 2/2; 0.092, 0.089 | 2/2; 0.081, 0.080 | 2/2; 0.078, 0.081 | 62 / 69 / 63-64 / 63 |
+| 14 | 2/2; 0.092, 0.076 | 0/2; 2.05, 2.04 (58/60) | 0/2; 1.71, 1.60 (59/60) | 0/2; 2.16, 1.54 (58, 59/60) | 64 / 71 / 71 / 71 |
+| 15 | 2/2; 0.491, 0.238 | 0/2; 6.04, 5.84 | 0/2; 5.13, 5.27 | 0/2; 5.38, 5.50 | 65 / 71 / 71 / 71 |
+| 16 | 0/2; 3.41, 3.83 | not run | not run | not run | 65 / - |
+
+- **Capacity: `off` 15, `fp32`, `fp16` and `q8` 13.**
+  `off` passes N = 15 in both repeats here; G16 passed it in 1 of 2 (capacity 14), so the control sits at the boundary G16 measured.
+- **The cost does not depend on the format.** From N = 14 on, every streaming arm's median service is 71 ms against `off`'s 64-65 ms, the same for 6.49 MB (`fp32`) and 2.07 MB (`q8`) messages, while serialization takes 1.5-2.2 ms.
+  So about 5 ms per update is lost outside the encoder; at N = 12 and 13, when the GPU has idle gaps, the loss is 0-1 ms for `fp16` and `q8` (6-7 ms for `fp32` at 13).
+  The cause was not tested; the sender thread shares the server's Python process (and its GIL) and the viewers its container's CPUs.
+- **Delivery** adds 6-15 ms to the server's p95 at N = 12 (`q8` 6-8, `fp16` 6-9, `fp32` 14-15 ms).
+- **Bandwidth**, a calculation, not a measurement: 13 users at 1 Hz need 27 MB/s (215 Mbit/s) in `q8` and 84 MB/s (675 Mbit/s) in `fp32`.
+- **Memory**: whole-GPU memory is the same in every arm at equal N (4,850-4,858 MiB).
+- **Recordings** (`outputs/streaming/G20/record/`, 660 MB, untracked): `q8` 240 files for 4 users x 60 s, mean 2,065,659 bytes; `fp16` 60 files for user 0, mean 3,244,608 bytes; every file decodes.
+
+**Null.**
+The matched control `off`, G16's server on the same code, interleaved at every N and repeat; back to back it runs 15.57 updates/s against G16's 15.71 and G19's 15.61.
+
+**Against the predictions registered in the runner header.**
+- P1 bytes 6.49, 3.24, 2.07 MB, each ±0.1%: **holds for `fp32` and `fp16`; `q8` is 2.066 MB, 0.2% below the registered value**, a rounding of the registered number, not of the format.
+- P2 encode `fp32` 2-8, `fp16` and `q8` 1-5 ms, decode 1-10 ms, reported only: `fp32` 1.90 ms, below its range; the others inside.
+- P3 renders >= 45 dB against `fp32` at every t, keyframe PSNR within 0.05 dB, refuted if a drop > 0.2 dB: **holds** (minimum 53.5 dB; -0.031 and -0.005 dB).
+- P4 step 0 `fp16` and `q8` 0.90-0.98x `off`, `fp32` 0.85-0.96x, refuted if `q8` < 0.85x: **holds for `fp16` and `fp32`; `q8` 0.896x, just below its range, not refuted.**
+- P5 capacity `off` 14 (13-14), `q8` 14 (13-14), `fp16` 13-14, `fp32` 13 (12-14), refuted if `q8`'s is below `off`'s minus 1: **refuted** (`off` 15, `q8` 13); `fp16` and `fp32` inside their ranges.
+- P6 at N = 12, delivery p95 minus server p95 `q8` and `fp16` <= 50 ms, `fp32` <= 80 ms, refuted if `q8` > 150 ms: **holds** (6-8, 6-9, 14-15 ms).
+- P7 240 `q8` files of about 2.07 MB and 60 `fp16` of about 3.24 MB, all decoding: **holds**.
+
+**Cost.**
+76 min wall clock (13:14-14:30Z): step A 1 min, step 0 4 min, sweep 66 min (34 runs), recordings 3 min; 44 timed runs, none redone; the lab's own GPU, no charge.
+
+**What it overturns.**
+- The registration's expectation that a smaller format keeps capacity: the bytes are not what costs capacity on this machine; about 5 ms per update outside the encoder is, in every format.
+- No earlier entry is refuted. `off` passing N = 15 in both repeats (G16: 1 of 2) moves no conclusion: G16's capacity of 14 was one repeat short at 15.
+`q8` is the format carried forward (a third of `fp32`, no visible change); the next step is to take the send path out of the server's loop and measure whether capacity returns.
+
+---
+
+## G22 - Keeping the input frames in page-locked memory gives back the 2 users that streaming cost: `q8` streaming serves 15 at 1 Hz with pinned frames against 13 without, as many as not streaming at all
+
+**Question.**
+Follow-up of G20 (issue #2). Streaming every update cost 2 users of capacity in every format; the median service rose from 64-65 to 71 ms while serialization took 1.5-2.2 ms.
+Where do the other ms go, and does keeping the input frames in page-locked memory give the capacity back?
+Registered in plan mode, approved 2026-11-29.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (41a99c9), as approved in plan mode, with the diagnostics below written into it before the run.
+- Diagnostics before the registration (back to back at N = 1, scripts in `outputs/scratch`, not results):
+  - a sender process with a shared-memory ring and a 0.5 ms GIL switch interval (both at d4ce84f, removed in 41a99c9) did not help: 13.88 and 14.03 updates/s against 13.95 for G20's sender thread and 15.99 without streaming;
+  - encoding without sending did not slow the next update (62-64 ms); sending did, from a thread or from another process alike (62.5-63.5 to 69.1-69.4 ms);
+  - the loss was in the depth stage, and in it in `upload_keyframes`: the pageable host-to-device copy of the keyframe's pixels took 0.95-1.3 ms without sending and 9.6-9.9 ms while sending, the depth graph 26.3-26.4 ms either way; with pinned frames the copy took 0.20 ms, 0.53-0.55 ms while sending.
+- `bench/capacity.py --pinned-inputs` (41a99c9): the clip's frames are pinned once, as a server would receive frames into pinned buffers, and `upload_keyframes` copies each with `non_blocking=True` and stacks them on the GPU; the values are the same.
+- Four arms, all G16's OptD server: `off` (the matched control), `pinned` (`--pinned-inputs`), `q8` (`--stream q8`, G20's), `q8pinned` (both).
+- Bug checks, exit 3 on failure: `probes/pinned_upload_check.py` (GPU, no model: pinned and pageable uploads bitwise equal for 1 and 3 frames); G20's `probes/update_format_check.py`; every timed run's ready lines carry its arm's `--stream` and `--pinned-inputs`.
+- Step 0: N = batch = 1 back to back, arms interleaved, 2 repeats. Step 1: G16's 1 Hz protocol (SLO on delivery for the streaming arms, as G20), N in 13..17, arms interleaved per N and repeat, 2 repeats, G2's stopping rule per arm.
+- Run 2026-11-29 14:47-16:02Z at 41a99c9 (every `meta.json`), default clocks, 44 runs, none redone or aborted, `foreign_procs` empty in all.
+
+**Command.**
+```
+bash experiments/streaming/run_G22_pinned-inputs.sh           # bug checks, step 0, sweep; resumable
+bash experiments/streaming/run_G22_pinned-inputs.sh metrics   # re-derives outputs/streaming/G22/metrics.json and prints the numbers below
+```
+
+**Result.**
+Both bug checks passed; every run's ready lines carried its arm.
+
+Step 0, back to back (r1, r2):
+
+| arm | updates/s | service p50 (ms) | depth stage p50 (ms, upload included) |
+|---|---|---|---|
+| `off` | 15.53, 14.98 | 62.1, 64.9 | 27.8, 30.4 |
+| `pinned` | 16.63, 16.65 (1.091x `off`) | 59.7, 59.6 | 25.7, 25.6 |
+| `q8` | 13.92, 14.30 (0.925x `off`) | 69.0, 68.6 | 35.5, 35.6 |
+| `q8pinned` | 15.87, 15.78 (0.951x `pinned`, 1.038x `off`) | 60.3, 60.2 | 26.5, 26.6 |
+
+The sweep (worst user's p95 in s, on delivery for the streaming arms; service and depth stage p50 in ms):
+
+| N | `off` | `pinned` | `q8` | `q8pinned` |
+|---|---|---|---|---|
+| 13 | 2/2; 0.073, 0.073; 62.3; 28.4 | 2/2; 0.062, 0.062; 60.1; 25.9 | 2/2; 0.078, 0.081; 63.3; 29.2 | 2/2; 0.073, 0.068; 60.3; 26.1 |
+| 14 | 2/2; 0.075, 0.074; 64.0; 29.4 | 2/2; 0.064, 0.064; 61.0; 27.0 | 0/2; 1.84, 1.81 (59/60); 70.8; 36.3 | 2/2; 0.070, 0.071; 61.5; 27.2 |
+| 15 | 2/2; 0.173, 0.282; 64.9; 29.6 | 2/2; 0.065, 0.065; 62.8; 27.6 | 0/2; 5.25, 5.37; 70.6; 36.3 | 2/2; 0.092, 0.150; 62.8; 27.7 |
+| 16 | 0/2; 3.61, 3.29 (57/60); 64.9; 29.3 | 0/2; 1.27, 1.28 (59/60); 63.6; 28.0 | not run | 0/2; 3.30, 3.38 (57/60); 63.4; 28.2 |
+| 17 | 0/2; 7.07, 7.10; 65.3; 29.6 | 0/2; 5.14, 4.99; 64.0; 28.3 | not run | 0/2; 6.65, 6.64; 63.4; 28.1 |
+
+- **Capacity: `off` 15, `pinned` 15, `q8` 13, `q8pinned` 15.** Streaming with pinned frames serves as many users as not streaming.
+- **The mechanism**: at N = 14, `q8`'s depth stage is 36.3 ms against `off`'s 29.4 (+6.9 ms), `q8pinned`'s 27.2 against `pinned`'s 27.0 (+0.2 ms); the service follows (+6.8 and +0.5 ms). The extra time of G20 was the pageable upload.
+- **Pinned frames help without streaming too**: 1.09x back to back, 2.5-3 ms less service under load, and p95 at N = 15 of 0.065 s against 0.17-0.28 s; `pinned` misses N = 16 narrowly (59/60 updates, p95 1.27 s), so the capacity stays 15 on this grid.
+- `off`'s depth stage is already 2-3 ms above `pinned`'s at every N without any sending, so the pageable copy is slow under load in general, not only next to the sender; why a pageable copy slows down (to 9-10 ms for about 1.5 MB in the diagnostics) was not found: Nsight Systems is not installed on this machine.
+- Delivery adds 5-10 ms to the server's p95 for `q8pinned` at N = 13.
+- Whole-GPU memory is the same in every arm at equal N (4,852-4,972 MiB).
+
+**Null.**
+The matched control `off`, G16's server on the same code, interleaved at every N and repeat (capacity 15, as G20's `off`); and `q8` reproduces G20's `q8` (capacity 13; service 70.6-70.8 ms from N = 14 against G20's 70.4-71.0).
+
+**Against the predictions registered in the runner header.**
+- P1 step 0 `off` 15.0-16.5, `pinned` 1.00-1.04x `off`, `q8` 0.86-0.93x, `q8pinned` 0.95-1.00x `pinned`, refuted if `q8pinned` < 0.93x `pinned`: **holds** (15.26; `pinned` 1.091x, above its range, not refuted; 0.925x; 0.951x).
+- P2 depth stage at step 0, `q8` 5-12 ms above `off`, `q8pinned` within 1.5 ms of `pinned`, refuted if more than 3 ms above: **holds** (+6.5 ms; +0.9 ms).
+- P3 capacity `off` 14-15, `pinned` 14-16 and not below `off`, `q8` 13 (12-14), `q8pinned` equal to `pinned` or one less, refuted if below `pinned` minus 1 or not above `q8`: **holds** (15, 15, 13, 15).
+- P4 service p50 at N = 14, `q8pinned` within 2 ms of `pinned`, refuted if more than 4 ms: **holds** (+0.5 ms).
+- P5 delivery p95 minus server p95 at N = 13 for `q8pinned` <= 50 ms: **holds** (5-10 ms).
+
+**Cost.**
+75 min wall clock (14:47-16:02Z); 44 timed runs, none redone; the diagnostics before it about 15 GPU minutes; the lab's own GPU, no charge.
+
+**What it overturns.**
+- G20's reading that about 5 ms per update is lost "outside the encoder" to the sender: it is lost in the pageable upload of the next keyframe, and pinned frames remove it.
+- The GIL reading of G20's open question (diagnostics above): a sender process did not help.
+- No measured number of an earlier entry is refuted.
+The configuration carried forward is OptD with `--pinned-inputs`, and `--stream q8` when streaming.
+
+---
+
+## G23 - A smaller Depth Anything V2 raises 1 Hz capacity from 15 to 20 (ViT-B) or 23 (ViT-S) at the same mean DAVIS PSNR; ViT-B moves fewer than 2% of windows by more than 0.5 dB, ViT-S 6.8%
+
+**Question.**
+Issue #6, step 1: a new knob for the per-user quality table.
+With pinned frames (G22) the depth model is 25.6 ms of a 60 ms update.
+How much faster is an update with Depth Anything V2 ViT-B or ViT-S instead of the released ViT-L, what does it cost in the authors' DAVIS 2017 val PSNR, and how many users does each serve at 1 Hz?
+Registered in plan mode, approved 2026-11-30.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (aa424ba), as approved in plan mode; the header lists what was known when it was written (G16-G22; the user's own pre-G19 numbers from outside this repository, at a locked clock and with the user's own PSNR) and a dry run and a smoke run before it.
+- `bench/capacity.py --depth-model vitl|vitb|vits` (aa424ba) builds StreamSplat's `DepthAnythingWrapper` with that size; `davis_eval.py depth --model` and `davis_bear.depth` make the DAVIS depth maps with it. The weights are the official Hugging Face files, added to `reproduce.sh` with their sha256 (Base CC BY-NC 4.0, Small Apache 2.0). StreamSplat was trained with ViT-L depth: ViT-B and ViT-S are inference-time swaps the model never saw.
+- Three arms, all G22's configuration (OptD with `--pinned-inputs`): `vitl` (the matched control), `vitb`, `vits`.
+- Bug checks, exit 3 on failure: ViT-L bf16 depth maps of judo made twice are byte-equal; every timed run's ready lines carry its arm's depth model; ViT-B's and ViT-S's maps differ from ViT-L's (positive control).
+- Step 0: N = batch = 1 back to back, arms interleaved, 2 repeats.
+- Step 1, quality (G16's protocol): bf16 depth maps of the 30 val sequences (1,999 frames) with each model; `eval --bf16` on all 1,849 val windows with each model's maps; `psnr_given` and `psnr_novel` paired per window against `vitl`; each model's maps against ViT-L's in levels of 0..255.
+- Step 2: G16's 1 Hz protocol, N in 14..24 and 26, arms interleaved per N and repeat, 2 repeats, G2's stopping rule per arm.
+- Run 2026-11-30 02:04-04:20Z at aa424ba (every `meta.json`), default clocks; 56 timed runs, none redone or aborted, `foreign_procs` empty in all.
+- The DAVIS frames are a local copy linked at `third_party/data/davis/DAVIS` (30 val sequences, 1,999 frames, as G16's).
+
+**Command.**
+```
+bash experiments/capacity/run_G23_depth-model-size.sh           # bug checks, step 0, quality, sweep; resumable
+bash experiments/capacity/run_G23_depth-model-size.sh metrics   # re-derives outputs/capacity/G23/metrics.json and prints the numbers below
+```
+
+**Result.**
+The bug checks passed: judo's ViT-L maps were byte-equal across two runs; every run's ready lines carried its arm; ViT-B's and ViT-S's maps differ from ViT-L's.
+
+Step 0, back to back (r1, r2):
+
+| arm | updates/s | service p50 (ms) | depth stage p50 (ms, upload included) |
+|---|---|---|---|
+| `vitl` | 16.73, 16.58 | 59.7, 59.8 | 25.7, 25.8 |
+| `vitb` | 21.30, 21.21 (1.276x) | 46.5, 47.0 | 12.8, 13.0 (0.50x) |
+| `vits` | 24.52, 24.67 (1.477x) | 40.3, 40.2 | 6.4, 6.3 (0.246x) |
+
+Quality on the 1,849 val windows in 30 sequences (`vitl`: `psnr_given` 37.568, `psnr_novel` 23.749 dB, equal to G16's 37.568 and 23.749):
+
+| arm | `psnr_given`: mean; change against `vitl` (mean; per window min to max; windows dropping > 0.5 dB) | `psnr_novel`: same columns | depth maps against ViT-L's: mean abs levels; equal pixels |
+|---|---|---|---|
+| `vitb` | 37.593; +0.026; -0.89 to +1.05; 0.3% | 23.748; -0.001; -2.86 to +4.76; 1.9% (36 windows) | 5.2; 17% |
+| `vits` | 37.605; +0.037; -0.97 to +1.67; 1.0% | 23.726; -0.022; -3.63 to +5.40; 6.8% (125 windows) | 8.5; 12% |
+
+- Per sequence, `vitb`'s mean `psnr_novel` change is within -0.08 to +0.20 dB in all 30; `vits`'s within -0.22 (india) to +0.22 dB (camel), with 4 sequences below -0.1 (india -0.22, shooting -0.15, car-shadow -0.13, gold-fish -0.11).
+  The windows dropping > 0.5 dB are spread over sequences (`vits`: cows 24, camel 18, india 17, bike-packing 9, of 125), and windows also gain > 0.5 dB (`vits` 77, `vitb` 57, against 125 and 36 dropping): the smaller models move individual windows both ways more than they move the mean.
+
+The sweep (worst user's p95 in s; service and depth stage p50 in ms, mean of the repeats):
+
+| N | `vitl` | `vitb` | `vits` |
+|---|---|---|---|
+| 14 | 2/2; 0.064, 0.064; 61.1; 27.0 | 2/2; 0.046, 0.046; 45.0; 12.3 | 2/2; 0.040, 0.040; 39.2; 6.5 |
+| 15 | 2/2; 0.066, 0.066; 62.9; 27.7 | 2/2; 0.047, 0.047; 45.5; 12.6 | 2/2; 0.040, 0.040; 39.3; 6.5 |
+| 16 | 0/2; 1.59, 1.61 (59/60); 63.9; 28.3 | 2/2; 0.048, 0.049; 46.1; 12.9 | 2/2; 0.041, 0.043; 39.7; 6.6 |
+| 17 | 0/2; 5.07, 5.06; 64.0; 28.3 | 2/2; 0.050, 0.050; 47.4; 14.0 | 2/2; 0.042, 0.042; 40.2; 6.8 |
+| 18 | not run | 2/2; 0.050, 0.050; 48.0; 14.2 | 2/2; 0.042, 0.042; 40.7; 7.2 |
+| 19 | | 2/2; 0.051, 0.051; 49.0; 14.4 | 2/2; 0.043, 0.043; 41.3; 7.4 |
+| 20 | | 2/2; 0.222, 0.319; 49.5; 14.3 | 2/2; 0.044, 0.043; 41.7; 7.4 |
+| 21 | | 0/2; 2.96, 3.02 (57/60); 49.8; 14.3 | 2/2; 0.044, 0.044; 42.3; 7.4 |
+| 22 | | 0/2; 5.43, 5.52; 49.7; 14.3 | 2/2; 0.045, 0.045; 43.2; 7.5 |
+| 23 | | not run | 2/2; 0.835, 0.950; 43.9; 7.4 |
+| 24 | | | 0/2; 3.22, 3.10 (57/60); 43.8; 7.4 |
+| 26 | | | 0/2; 7.36, 7.46; 43.8; 7.4 |
+
+- **Capacity: `vitl` 15, `vitb` 20, `vits` 23** (both repeats; none at the grid's edge, no gap next to any).
+  Each is 0.90, 0.94 and 0.94 of its arm's back-to-back rate (16.66, 21.26, 24.60 updates/s).
+- Below capacity the worst p95 is 0.064-0.066 s (`vitl`), 0.046-0.051 s (`vitb`), 0.040-0.045 s (`vits`).
+- Whole-GPU memory: `vitl` 4,854-4,972 MiB, `vitb` 3,334-3,550, `vits` 2,804-3,048 at the N each ran.
+
+**Null.**
+The matched control `vitl`, G22's configuration on the same code, interleaved at every step: back to back 16.66 updates/s against G22's `pinned` 16.64, capacity 15 as G22's, and DAVIS val PSNR equal to G16's to 3 decimals (37.568, 23.749).
+
+**Against the predictions registered in the runner header.**
+- P1 step 0 `vitl` 15.8-17.2, `vitb` 1.20-1.45x, `vits` 1.35-1.75x, refuted if `vits` <= `vitb` or `vitb` < 1.10x: **holds** (16.66; 1.276x; 1.477x).
+- P2 depth stage `vitb` 0.40-0.65x, `vits` 0.15-0.40x: **holds** (0.50x; 0.246x).
+- P3 mean change -0.15 to +0.10 dB and <= 3% of windows dropping > 0.5 dB, refuted if a mean drops > 0.3 dB or > 5% of windows drop > 0.5 dB: **holds for `vitb`** (+0.026, -0.001 dB; 0.3%, 1.9%); **refuted for `vits`** by `psnr_novel`'s windows (6.8% drop > 0.5 dB), though its means hold (+0.037, -0.022 dB).
+- P4 depth maps `vitb` <= 8 levels, `vits` <= 12: **holds** (5.2, 8.5).
+- P5 capacity `vitl` 15-16, `vitb` 17-20, `vits` 20-24, refuted if `vitb` <= `vitl` or `vits` <= `vitb`: **holds** (15, 20, 23).
+- P6 capacity 0.86-0.96x the step-0 rate: **holds** (0.90, 0.94, 0.94).
+
+**Cost.**
+About 2 h 20 min wall clock: the bug checks before 02:04Z, step 0 02:04-02:10Z, depth maps 02:10-02:16Z, evaluations 02:16-02:49Z, sweep 02:49-04:20Z; 56 timed runs, none redone; the lab's own GPU, no charge.
+
+**What it overturns.**
+- The report's capacity of 14 at its quality: at the same mean DAVIS PSNR (within 0.03 dB), ViT-B serves 20 users and ViT-S 23; the depth model, not the StreamSplat model, was the cheapest place to cut.
+- The registration's claim that ViT-S changes few windows: it moves 6.8% of the novel-frame windows down by more than 0.5 dB (and 4.2% up); ViT-B moves 1.9% down (3.1% up). For a per-user allocator, `vitb` is the safe step and `vits` the fast one whose per-scene effect varies.
+- Same-view PSNR cannot see geometry: ViT-S's depth maps differ from ViT-L's by 8.5 levels on average; how much the reconstructed geometry moves was not measured here.
+
+---
+
+## G24 - At one keyframe per second the novel frames score 17.7 dB of the authors' PSNR, 5.9 dB below the report's 23.6 at 4.8 keyframes per second; each halving of the keyframe rate costs 2.56 dB, and ViT-S or ViT-B depth costs nothing at any rate
+
+**Question.**
+Issue #6: the quality side of the per-user knob table.
+The report's quality (G8, G12, G16) is measured on keyframes 5 frames apart (about 4.8 per second at DAVIS's 24 fps), its capacity at one keyframe per user per second (24 frames apart).
+How does the authors' DAVIS 2017 val PSNR change with the keyframe gap, for each depth model?
+Registered in plan mode, approved 2026-11-30.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (a21ae5e), as approved in plan mode, written after G23's results (listed in the header) and before this run.
+- `davis_eval.py eval --gap g` (a21ae5e): frames i and i+g are the model's two inputs and the 4 novel frames are i + round(k g / 5), k = 1..4, rendered at their true times. `SplatModel.forward` normalises the timestamps by the last one and its predictor reads only the first and last frames (`model/model_utils.py`), so the window is the authors' with wider spacing; g = 5 is G8's window exactly (offsets 0..5).
+- No server runs and no new depth maps: G23's bf16 maps per model, and G23's windows at gap 5. `eval --bf16` on the 30 val sequences.
+- Gaps 8, 12, 24 on all 30 sequences, 48 on the 24 sequences longer than 48 frames; `vitl` and `vits` at every gap, `vitb` at 24.
+- The unit is the sequence: windows are averaged per sequence, then over sequences (so `vitl` at gap 5 is 23.608 dB here against G23's window mean 23.749). Model changes are paired per window at equal gaps.
+- Bug check, exit 3 on failure: `eval --gap 5` on judo with G23's ViT-L maps reproduces G23's rows bit for bit.
+- Run 2026-11-30 07:09-08:25Z at a21ae5e.
+
+**Command.**
+```
+G23_DAVIS=<G23's outputs/capacity/G23/davis> bash experiments/capacity/run_G24_quality-vs-keyframe-gap.sh   # resumable
+bash experiments/capacity/run_G24_quality-vs-keyframe-gap.sh metrics   # re-derives outputs/capacity/G24/metrics.json
+```
+
+**Result.**
+The bug check passed: `--gap 5` reproduced G23's 29 judo rows bit for bit.
+
+Mean over sequences (dB); the last two columns on the 24 sequences that every gap covers:
+
+| model@gap | keyframes per second | windows | `psnr_given` | `psnr_novel` | `psnr_given`, 24 seq. | `psnr_novel`, 24 seq. |
+|---|---|---|---|---|---|---|
+| `vitl`@5 | 4.8 | 1,849 | 37.794 | 23.608 | 37.621 | 24.218 |
+| `vitl`@8 | 3 | 1,759 | 37.761 | 21.343 | 37.606 | 21.897 |
+| `vitl`@12 | 2 | 1,639 | 37.731 | 20.202 | 37.579 | 20.759 |
+| `vitl`@24 | 1 | 1,279 | 37.719 | 17.687 | 37.530 | 18.138 |
+| `vitl`@48 | 0.5 | 603 | - | - | 37.431 | 16.751 |
+| `vits`@5 | 4.8 | 1,849 | 37.828 | 23.581 | 37.661 | 24.199 |
+| `vits`@8 | 3 | 1,759 | 37.800 | 21.355 | 37.646 | 21.915 |
+| `vits`@12 | 2 | 1,639 | 37.767 | 20.212 | 37.623 | 20.771 |
+| `vits`@24 | 1 | 1,279 | 37.752 | 17.700 | 37.572 | 18.146 |
+| `vits`@48 | 0.5 | 603 | - | - | 37.482 | 16.753 |
+| `vitb`@24 | 1 | 1,279 | 37.732 | 17.694 | 37.553 | 18.144 |
+
+- **The novel frames fall 2.56 dB per doubling of the gap** (per-sequence slope over gaps 5, 8, 12, 24, mean over 30 sequences; 1.44 to 3.59), strictly in all 30 sequences; from gap 24 to 48 a further 1.39 dB on the 24 long sequences.
+- **At one keyframe per second, `psnr_novel` is 17.69 dB** (window mean 17.86) against 23.61 (23.75) at the report's gap 5: the report's quality and its capacity are 5.9 dB apart.
+- **The keyframes themselves barely move**: `psnr_given` changes by -0.075 dB from gap 5 to 24.
+- **The depth model costs nothing at any gap**: `vits` against `vitl`, paired per window, changes `psnr_novel` by -0.022 (gap 5), +0.015 (8), +0.010 (12), +0.011 (24), +0.004 dB (48); `vitb` +0.007 at 24. The windows dropping > 0.5 dB with `vits` shrink as the gap grows, 6.8%, 3.1%, 1.4%, 0.3% and 0% (`vitb` at 24: 0%), and its per-doubling slope is 2.54 against `vitl`'s 2.56 dB.
+
+**Null.**
+`vitl`, the released depth model, at every gap; and at gap 5 G23's windows, which `--gap 5` reproduces bit for bit.
+
+**Against the predictions registered in the runner header.**
+- P1 the gap-5 check passes: **holds**.
+- P2 `vitl` `psnr_novel` 1.2-2.6 dB per doubling, strictly decreasing in >= 26 of 30 sequences, 19.0-21.5 dB at gap 24, refuted if the slope is < 0.8 or > 3.5 dB or fewer than 22 sequences are monotone: **holds for the slope and the monotonicity** (2.56 dB, at the top of the range; 30 of 30); **the level at gap 24 is below its range** (17.69 dB), not a refutation condition.
+- P3 `vitl` `psnr_given` -2.0 to +0.2 dB from gap 5 to 24: **holds** (-0.075).
+- P4 `vits` and `vitb` within -0.15 to +0.10 dB of `vitl` at every gap, refuted if a mean drops > 0.3 dB: **holds** (-0.022 to +0.015).
+- P5 `vits`'s slope within 0.3 dB of `vitl`'s, refuted if more than 0.6 dB apart: **holds** (0.015 dB apart).
+- P6 gap 48 1.0-3.0 dB below gap 24 on the same sequences: **holds** (1.39).
+
+**Cost.**
+76 min wall clock (07:09-08:25Z), 9 evaluations and the check; the lab's own GPU, no charge.
+
+**What it overturns.**
+- The report's pairing of capacity (one keyframe per user per second) with its quality (keyframes 5 frames apart): at the capacity's rate the novel frames are 5.9 dB worse than the quality the report states. Every capacity number should be read with the rate it was measured at.
+- G23's caution about ViT-S's per-window spread holds only at gap 5; at one keyframe per second it moves 0.3% of windows by more than 0.5 dB, and the mean not at all.
+- For issue #6: the depth model is capacity at no quality cost, and the keyframe rate is the knob that trades quality against GPU time (2.56 dB per doubling).
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
@@ -1262,3 +1672,5 @@ python3 -c 'import json; m=json.load(open("outputs/reproduce/G18/metrics.json"))
 | The 1 Hz capacity is the largest N below the server's back-to-back throughput (G15's reading; G16 P6) | G16 | `fast` fails at 11 below its 11.64 updates/s (57/60 updates, p95 3.6 s) and `depthbf16` passes 15 below 15.71 in 1 of 2 repeats: capacity 10 and 14, one grid step below the rule in both arms, inside P6's tolerance; N passed up to about 0.89 of the rate. |
 | `reproduce.sh` builds both images from a fresh public clone (G17 P2) | G17 | The TeX image's `tlmgr install` failed on a CTAN mirror; 208f59f ships the two `.sty` files instead; rerun as G18. |
 | Removing the host waits gives 1.02x at batch 4 (G13 title and table) | G17 | A rounding error: the ratio of the means is 1.0147, so 1.01x, as G13's "+1.5%" says. |
+| ViT-S depth moves <= 5% of DAVIS val windows' novel-frame PSNR down by more than 0.5 dB (G23 P3) | G23 | 6.8% (125 of 1,849) drop and 4.2% (77) gain; the mean change is -0.022 dB and ViT-B's share is 1.9%. |
+| Streaming every update in `q8` costs at most one user of capacity (G20 P5) | G20 | `off` 15, `q8` 13 (`fp16` and `fp32` 13 too): from N = 14 every streaming arm's service is 71 ms against 64-65, in every format, with 1.5-2.2 ms of it serialization. |
