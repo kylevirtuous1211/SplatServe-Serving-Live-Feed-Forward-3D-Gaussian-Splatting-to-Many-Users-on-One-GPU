@@ -107,7 +107,8 @@ def load_streamsplat_inputs(args):
     from PIL import Image
     from model.depth_wrapper import DepthAnythingWrapper
     model, opt = load_streamsplat(args.compile, checkpointing=getattr(args, "checkpointing", True))
-    depth_model = DepthAnythingWrapper(opt.depth_model_name).to("cuda")
+    # --depth-model (G23): the Depth Anything V2 size; the released config's is vitl
+    depth_model = DepthAnythingWrapper(getattr(args, "depth_model", None) or opt.depth_model_name).to("cuda")
     height, width = opt.image_height, opt.image_width
     model_inputs, depth_inputs = [], []
     for array in iio.get_reader(args.video):
@@ -159,11 +160,15 @@ def setup_streamsplat(args):
     return step, tensor_bytes(model, depth_model)
 
 
-def upload_keyframes(inputs, indices):
+def upload_keyframes(inputs, indices, pinned=False):
     """inputs as load_streamsplat_inputs returns them; the listed clip frames on the GPU as one batch: RGB in [0, 1]
-    [B, 3, H, W] for the model, and the depth model's uint8 pixels [B, 3, h, w]."""
+    [B, 3, H, W] for the model, and the depth model's uint8 pixels [B, 3, h, w]. pinned (--pinned-inputs, G22): the
+    frames are in page-locked memory and each is copied by DMA, then stacked on the GPU; the values are the same."""
     import torch
     _, _, _, _, model_inputs, depth_inputs = inputs
+    if pinned:
+        rgb = torch.stack([model_inputs[index].cuda(non_blocking=True) for index in indices]).float().div_(255)
+        return rgb, torch.stack([depth_inputs[index].cuda(non_blocking=True) for index in indices])
     rgb = torch.stack([model_inputs[index] for index in indices]).cuda().float().div_(255)
     return rgb, torch.stack([depth_inputs[index] for index in indices]).cuda()
 
@@ -236,6 +241,10 @@ def setup_streamsplat_server(args):
     import torch
     inputs = load_streamsplat_inputs(args)
     model, depth_model, _, _, model_inputs, _ = inputs
+    pinned = getattr(args, "pinned_inputs", False)
+    if pinned:  # G22: the clip's frames in page-locked memory, as a server would receive them into pinned buffers
+        for frames in inputs[4:6]:
+            frames[:] = [frame.pin_memory() for frame in frames]
     previous, consumed = [None] * args.n, [0] * args.n
     times = torch.tensor([[0.0, 1.0]], device="cuda")
     depth_bf16 = getattr(args, "depth_bf16", False)
@@ -274,7 +283,7 @@ def setup_streamsplat_server(args):
                     previous[rank] = row_of(features, slot, len(unprimed) > 1)
                     consumed[rank] += 1
             depth_start = time.time()
-            rgb, pixels = upload_keyframes(inputs, [clip_index(rank) for rank in ranks])
+            rgb, pixels = upload_keyframes(inputs, [clip_index(rank) for rank in ranks], pinned)
             disparity = depth(pixels)
             torch.cuda.synchronize()
             depth_seconds = time.time() - depth_start
@@ -309,13 +318,81 @@ def setup_streamsplat_server(args):
             consumed[rank] += 1
         return {"gaussians": output["pred_gs"]["xyz"].shape[1], "service_depth": depth_seconds}, output["pred_gs"]
 
-    return cached_step if getattr(args, "cache", False) else step, tensor_bytes(model, depth_model)
+    def skip(rank, count):  # --latest-wins (G19): the user's next update takes the keyframe count clip frames later
+        consumed[rank] += count
+
+    chosen = cached_step if getattr(args, "cache", False) else step
+    chosen.skip = skip
+    return chosen, tensor_bytes(model, depth_model)
+
+
+class Streamer:
+    """--stream (G20): a WebSocket server on 127.0.0.1:port in its own thread, one connection per user at /user/<rank>,
+    and the viewers' process (bench/stream_client.py) in the same container. send() hands an encoded update to the
+    user's connection and returns at once; close() sends the end of stream and waits for the viewers to finish."""
+
+    def __init__(self, n, port, run, record):
+        import asyncio, websockets
+        self.n, self.loop, self.queues, self.connected = n, asyncio.new_event_loop(), {}, threading.Event()
+        started = threading.Event()
+
+        async def handler(socket):
+            rank = int(socket.path.rsplit("/", 1)[1])
+            queue = self.queues[rank] = asyncio.Queue()
+            if len(self.queues) == n:
+                self.connected.set()
+            while (message := await queue.get()) is not None:
+                await socket.send(message)
+
+        async def start():
+            self.server = await websockets.serve(handler, "127.0.0.1", port, max_size=None, compression=None,
+                                                 ping_interval=None)
+            started.set()
+
+        def run_loop():
+            asyncio.set_event_loop(self.loop)
+            self.loop.run_until_complete(start())
+            self.loop.run_forever()
+
+        threading.Thread(target=run_loop, daemon=True).start()
+        started.wait()
+        self.viewers = subprocess.Popen([sys.executable, str(Path(__file__).with_name("stream_client.py")), "--port", str(port),
+                                         "--n", str(n), "--out", str(Path(run, "recv.jsonl")), "--record", str(record),
+                                         "--record-dir", str(Path(run, "record"))])
+        if not self.connected.wait(120):
+            raise RuntimeError("the viewers did not connect")
+
+    def send(self, rank, message):
+        self.loop.call_soon_threadsafe(self.queues[rank].put_nowait, message)
+
+    def close(self):
+        for rank in range(self.n):
+            self.send(rank, None)
+        self.viewers.wait(timeout=300)
+
+        async def shutdown():
+            self.server.close()
+            await self.server.wait_closed()
+
+        import asyncio
+        asyncio.run_coroutine_threadsafe(shutdown(), self.loop).result(30)
+        self.loop.call_soon_threadsafe(self.loop.stop)
 
 
 def serve(args):
-    """One process, --n users: the release schedule, termination and log lines of user, for every user at once."""
+    """One process, --n users: the release schedule, termination and log lines of user, for every user at once.
+    G19 adds two switches; with neither, the loop is G16's.
+      --admission  : a user joins at its first release; the server admits it only if (admitted + 1) / period
+                     <= --admission-margin x the throughput it measures (updates/s, from the median warm-up update,
+                     then an EWMA of each update's service), else rejects it for the whole run.
+      --latest-wins: when a user is served, the keyframes released before its newest one are dropped unserved
+                     and the update takes the newest one, paired with the last served keyframe."""
     import torch
     outs = [open(Path(args.out, f"user{rank}.jsonl"), "w") for rank in range(args.n)]
+    admission, latest_wins = getattr(args, "admission", False), getattr(args, "latest_wins", False)
+    stream = getattr(args, "stream", "off")
+    if stream != "off":
+        import update_format
 
     def emit(rank, **fields):
         outs[rank].write(json.dumps({"rank": rank, "pid": os.getpid(), "t": time.time(), **fields}) + "\n")
@@ -325,14 +402,24 @@ def serve(args):
         step, weight_bytes = setup_streamsplat_server(args)
         for first in range(0, args.n, args.batch):  # every user's first keyframe
             step(list(range(first, min(first + args.batch, args.n))))
+        warm_services = []
         for _ in range(args.warmup):  # every batch size the run can form
             for size in range(1, min(args.batch, args.n) + 1):
-                step(list(range(size)))
+                start = time.time()
+                _, warm_gs = step(list(range(size)))
+                if size == 1:
+                    warm_services.append(time.time() - start)
+                if stream != "off":  # the encoder's first calls allocate
+                    update_format.encode(warm_gs, 0, stream, {})
+        service_estimate = percentile(warm_services, .5)
+        streamer = Streamer(args.n, args.stream_port, args.out, args.record_users) if stream != "off" else None
         torch.cuda.reset_peak_memory_stats()
         for rank in range(args.n):
             emit(rank, event="ready", weight_bytes=weight_bytes, reserved=torch.cuda.memory_reserved(),
                  python_optimize=not __debug__,  # true under -O (--nosync)
-                 depth_bf16=getattr(args, "depth_bf16", False))  # what the server itself received
+                 depth_bf16=getattr(args, "depth_bf16", False),  # what the server itself received
+                 admission=admission, latest_wins=latest_wins, stream=stream,
+                 pinned_inputs=getattr(args, "pinned_inputs", False), depth_model=getattr(args, "depth_model", "vitl"))
         Path(args.barrier, "ready.0").touch()
         go = Path(args.barrier, "go")
         while not go.exists():
@@ -340,6 +427,10 @@ def serve(args):
         origin = [float(go.read_text()) + rank / args.n * args.period for rank in range(args.n)]  # as user's t0
         done = [0] * args.n
         active = set(range(args.n))
+        undecided, admitted = set(range(args.n)) if admission else set(), set()
+        last = math.ceil(args.duration / args.period) - 1 if args.period else None  # each user's last keyframe
+        if args.max_updates:
+            last = args.max_updates - 1 if last is None else min(last, args.max_updates - 1)
 
         def release(rank):
             return origin[rank] + done[rank] * args.period
@@ -348,19 +439,54 @@ def serve(args):
             now = time.time()
             active = {rank for rank in active if not (args.max_updates and done[rank] >= args.max_updates)
                       and max(release(rank), now) - origin[rank] < args.duration}
+            for rank in sorted((rank for rank in undecided if origin[rank] <= now), key=lambda rank: origin[rank]):
+                undecided.discard(rank)
+                rate = 1 / service_estimate
+                if (len(admitted) + 1) / args.period <= args.admission_margin * rate:
+                    admitted.add(rank)
+                    emit(rank, event="admitted", join=origin[rank], rate=rate, admitted=len(admitted))
+                else:
+                    active.discard(rank)
+                    emit(rank, event="rejected", join=origin[rank], rate=rate, admitted=len(admitted))
             pending = sorted((rank for rank in active if release(rank) <= now), key=release)[:args.batch]
             if not pending:
                 if active:
                     time.sleep(max(0.0, min(release(rank) for rank in active) - time.time()))
                 continue
+            if latest_wins:
+                for rank in pending:
+                    newest = min(int((now - origin[rank]) // args.period), last)
+                    for j in range(done[rank], newest):
+                        emit(rank, event="drop", j=j, release=origin[rank] + j * args.period)
+                    if newest > done[rank]:
+                        step.skip(rank, newest - done[rank])
+                        done[rank] = newest
             start = time.time()
-            fields, _ = step(pending)
+            fields, pred_gs = step(pending)
             end = time.time()
+            sent = {}
+            if streamer:  # serialize on this thread (pred_gs is overwritten by the next step), send on the streamer's
+                for slot, rank in enumerate(pending):
+                    begin = time.time()
+                    message = update_format.encode(pred_gs, slot, stream, {"user": rank, "keyframe": done[rank],
+                                                                            "release": release(rank), "server_end": end})
+                    streamer.send(rank, message)
+                    sent[rank] = {"serialize": time.time() - begin, "bytes": len(message)}
+            if admission:  # EWMA of one update's service
+                service_estimate = 0.8 * service_estimate + 0.2 * (end - start) / len(pending)
             for rank in pending:
                 emit(rank, event="update", j=done[rank], release=release(rank), start=start, end=end,
                      latency=end - release(rank), service=end - start, batch=len(pending),
-                     peak_alloc=torch.cuda.max_memory_allocated(), reserved=torch.cuda.memory_reserved(), **fields)
+                     peak_alloc=torch.cuda.max_memory_allocated(), reserved=torch.cuda.memory_reserved(), **fields,
+                     **sent.get(rank, {}))
                 done[rank] += 1
+        if latest_wins:  # a keyframe still waiting when its user's schedule ends is dropped, not left uncounted
+            for rank in range(args.n):
+                if not admission or rank in admitted:
+                    for j in range(done[rank], last + 1):
+                        emit(rank, event="drop", j=j, release=origin[rank] + j * args.period, at_end=True)
+        if streamer:
+            streamer.close()
     except (torch.cuda.OutOfMemoryError, RuntimeError) as error:
         if "out of memory" not in str(error).lower():
             raise
@@ -449,6 +575,8 @@ def percentile(values, q):
 def summarise(run, args, procs, t_go):
     expected = args.max_updates or math.ceil(args.duration / args.period)
     users = []
+    streamed = getattr(args, "stream", "off") != "off"
+    recv = [json.loads(line) for line in (run / "recv.jsonl").read_text().splitlines()] if streamed and (run / "recv.jsonl").exists() else []
     for rank in range(args.n):
         proc = procs[rank % len(procs)]
         log = run / f"user{rank}.jsonl"
@@ -457,17 +585,43 @@ def summarise(run, args, procs, t_go):
         ready = next((row for row in rows if row["event"] == "ready"), {})
         latency, service = [row["latency"] for row in updates], [row["service"] for row in updates]
         oom = any(row["event"] == "oom" for row in rows)
+        rejected = any(row["event"] == "rejected" for row in rows)
+        # --stream (G20): delivery = the viewer's receive time; the SLO then holds on delivery, not on the server's end
+        received = {row["keyframe"]: row for row in recv if row["rank"] == rank}
+        delivery = [received[row["j"]]["recv"] - row["release"] for row in updates if row["j"] in received]
+        slo_latency = delivery if streamed else latency
+        dropped = sum(row["event"] == "drop" for row in rows)
+        # freshness (G19): the age of the newest keyframe whose update has finished, every 0.05 s from 5 s after
+        # the user's first release to the end of its schedule
+        origin = t_go + rank / args.n * args.period if t_go else None
+        finished = sorted((row["end"], row["release"]) for row in updates)
+        ages, newest, index = [], None, 0
+        for tick in range(int((args.duration - 5) / 0.05)) if origin and finished else []:
+            now = origin + 5 + tick * 0.05
+            while index < len(finished) and finished[index][0] <= now:
+                newest = max(newest or finished[index][1], finished[index][1])
+                index += 1
+            if newest is not None:
+                ages.append(now - newest)
         # the PID the user process reports itself: under docker --pid=host that is its host PID, not the client's
         users.append({"rank": rank, "pid": rows[0]["pid"] if rows else proc.pid, "rc": proc.returncode, "oom": oom,
-                      "updates": len(updates), "expected": expected,
+                      "updates": len(updates), "expected": expected, "rejected": rejected, "dropped": dropped,
+                      "age_mean": sum(ages) / len(ages) if ages else None, "age_p95": percentile(ages, .95),
                       "lat_p50": percentile(latency, .5), "lat_p95": percentile(latency, .95),
                       "svc_p50": percentile(service, .5), "svc_p95": percentile(service, .95),
                       "svc_depth_p50": percentile([row["service_depth"] for row in updates if "service_depth" in row], .5),
                       "gaussians_p50": percentile([row["gaussians"] for row in updates], .5),
                       "weight_bytes": ready.get("weight_bytes"),
                       "peak_alloc": max((row["peak_alloc"] for row in updates), default=None),
-                      "meets_slo": proc.returncode == 0 and not oom and len(updates) >= expected
-                                   and percentile(latency, .95) <= args.slo,
+                      # a dropped keyframe counts as handled (--latest-wins); a rejected user has no SLO
+                      "meets_slo": None if rejected else proc.returncode == 0 and not oom
+                                   and len(updates) + dropped >= expected and bool(slo_latency)
+                                   and (not streamed or len(delivery) == len(updates))
+                                   and percentile(slo_latency, .95) <= args.slo,
+                      **({"delivered": len(delivery), "dlv_p50": percentile(delivery, .5), "dlv_p95": percentile(delivery, .95),
+                          "ser_p50": percentile([row["serialize"] for row in updates], .5),
+                          "ser_p95": percentile([row["serialize"] for row in updates], .95),
+                          "bytes_p50": percentile([row["bytes"] for row in updates], .5)} if streamed else {}),
                       **({"batch_p50": percentile([row["batch"] for row in updates], .5),
                           "batch_max": max((row["batch"] for row in updates), default=None)} if args.batch else {})})
     samples = [json.loads(line) for line in (run / "smi.jsonl").read_text().splitlines()]
@@ -483,9 +637,11 @@ def summarise(run, args, procs, t_go):
                 proc_mib[int(pid)] = max(proc_mib.get(int(pid), 0), int(mib))
     util = [int(row["gpu"].split(", ")[0]) for row in samples if t_go and row["t"] >= t_go]
     return {"n": args.n, "k": args.k, "period": args.period, "mps": args.mps,
-            **({"batch": args.batch, "cache": args.cache, "bf16": args.bf16, "nosync": args.nosync, "checkpointing": args.checkpointing, "graphs": args.graphs, "depth_bf16": args.depth_bf16} if args.batch else {}),
-            "slo": args.slo, "expected": expected,
-            "all_meet_slo": all(entry["meets_slo"] for entry in users), "users": users,
+            **({"batch": args.batch, "cache": args.cache, "bf16": args.bf16, "nosync": args.nosync, "checkpointing": args.checkpointing, "graphs": args.graphs, "depth_bf16": args.depth_bf16,
+                "admission": args.admission, "admission_margin": args.admission_margin, "latest_wins": args.latest_wins,
+                "stream": args.stream, "pinned_inputs": args.pinned_inputs, "depth_model": args.depth_model} if args.batch else {}),
+            "slo": args.slo, "expected": expected, "rejected": sum(entry["rejected"] for entry in users),
+            "all_meet_slo": all(entry["meets_slo"] for entry in users if not entry["rejected"]), "users": users,
             "proc_vram_mib_max": proc_mib, "foreign_procs": sorted(foreign), "gpu_util_mean": sum(util) / len(util) if util else None,
             "gpu_mem_mib_max": max((int(row["gpu"].split(", ")[1]) for row in samples), default=None)}
 
@@ -516,7 +672,11 @@ def sweep(args):
                  "--cache" if args.cache else "--no-cache", "--bf16" if args.bf16 else "--no-bf16",
                  "--nosync" if args.nosync else "--no-nosync", "--graphs" if args.graphs else "--no-graphs",
                  "--checkpointing" if args.checkpointing else "--no-checkpointing",
-                 "--depth-bf16" if args.depth_bf16 else "--no-depth-bf16"]
+                 "--depth-bf16" if args.depth_bf16 else "--no-depth-bf16",
+                 "--admission" if args.admission else "--no-admission", "--admission-margin", args.admission_margin,
+                 "--latest-wins" if args.latest_wins else "--no-latest-wins",
+                 "--stream", args.stream, "--stream-port", args.stream_port, "--record-users", args.record_users,
+                 "--pinned-inputs" if args.pinned_inputs else "--no-pinned-inputs", "--depth-model", args.depth_model]
     workers = 1 if args.batch else args.n
     containers = [f"capacity-{os.getpid()}-{rank}" for rank in range(workers)] if args.model == "streamsplat" else []
 
@@ -612,6 +772,21 @@ def main():
                         help="with --cache --nosync: replay each batch size's depth and model stages as CUDA graphs (C4)")
     parser.add_argument("--depth-bf16", action=argparse.BooleanOptionalAction, default=False,
                         help="with --batch: run the depth model (Depth Anything V2) under bf16 autocast (G16)")
+    parser.add_argument("--admission", action=argparse.BooleanOptionalAction, default=False,
+                        help="with --batch: admit a user at its first release only within --admission-margin of the measured throughput (G19)")
+    parser.add_argument("--admission-margin", type=float, default=0.89,
+                        help="share of the measured throughput the admitted users' keyframe rate may use (G16's 0.89)")
+    parser.add_argument("--latest-wins", action=argparse.BooleanOptionalAction, default=False,
+                        help="with --batch: serve each user's newest released keyframe and drop the older ones (G19)")
+    parser.add_argument("--stream", choices=["off", "fp32", "fp16", "q8"], default="off",
+                        help="with --batch: send every update to its user's WebSocket in this format (G20, bench/update_format.py)")
+    parser.add_argument("--stream-port", type=int, default=8765)
+    parser.add_argument("--record-users", type=int, default=0,
+                        help="with --stream: the viewers save users 0..k-1's updates as .ssu files under <run>/record")
+    parser.add_argument("--pinned-inputs", action=argparse.BooleanOptionalAction, default=False,
+                        help="with --batch --cache: keep the clip's frames in page-locked memory and upload them by DMA (G22)")
+    parser.add_argument("--depth-model", choices=["vitl", "vitb", "vits"], default="vitl",
+                        help="streamsplat: the Depth Anything V2 size (G23); the released config uses vitl")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--run-dir")
     parser.add_argument("--rank", type=int, default=0)
@@ -634,6 +809,14 @@ def main():
         parser.error("--no-checkpointing needs --batch")
     if args.depth_bf16 and not args.batch:
         parser.error("--depth-bf16 needs --batch")
+    if (args.admission or args.latest_wins) and not args.batch:
+        parser.error("--admission and --latest-wins need --batch")
+    if args.pinned_inputs and not (args.batch and args.cache):
+        parser.error("--pinned-inputs needs --batch and --cache")
+    if args.stream != "off" and not args.batch:
+        parser.error("--stream needs --batch")
+    if (args.admission or args.latest_wins) and args.period == 0:
+        parser.error("--admission and --latest-wins need --period > 0")
     {"user": user, "server": serve, "sweep": sweep}[args.mode](args)
 
 

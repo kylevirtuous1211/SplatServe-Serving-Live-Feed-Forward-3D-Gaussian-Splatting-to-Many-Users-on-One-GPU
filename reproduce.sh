@@ -29,6 +29,8 @@ REFERENCE=full-2026-11-25  # the tag whose results/ holds the published numbers 
 DOWNLOADS="
 streamsplat.safetensors|$STREAMSPLAT/checkpoints|8a1506acbf65a07333c096cd0e2131f90eeff5be12d6e9fb716b3a840fc1b6dd|https://drive.usercontent.google.com/download?id=1xMsK8_EfFFdXX9oeP-696xWRDv4qhDnL&export=download&confirm=t
 depth_anything_v2_vitl.pth|$STREAMSPLAT/checkpoints|a7ea19fa0ed99244e67b624c72b8580b7e9553043245905be58796a608eb9345|https://huggingface.co/depth-anything/Depth-Anything-V2-Large/resolve/cbbb86a30ce19b5684b7a05155dc7e6cbc7685b9/depth_anything_v2_vitl.pth
+depth_anything_v2_vitb.pth|$STREAMSPLAT/checkpoints|0d2b7002e62d39d655571c371333340bd88f67ab95050c03591555aa05645328|https://huggingface.co/depth-anything/Depth-Anything-V2-Base/resolve/a4e71a6c2ce52fe50df0f212066b0d4a87be9b5e/depth_anything_v2_vitb.pth
+depth_anything_v2_vits.pth|$STREAMSPLAT/checkpoints|715fade13be8f229f8a70cc02066f656f2423a59effd0579197bbf57860e1378|https://huggingface.co/depth-anything/Depth-Anything-V2-Small/resolve/03876f8651c73a60fe4c2c48294e09fcb6838fcf/depth_anything_v2_vits.pth
 dinov2_vitb14_reg4_pretrain.pth|$TORCH_HUB|73182a088cf94833c94b1666d1c99e02fe87e2007bff57b564fb6206e25dba71|https://dl.fbaipublicfiles.com/dinov2/dinov2_vitb14/dinov2_vitb14_reg4_pretrain.pth
 vgg.pth|$TORCH_HUB|a78928a0af1e5f0fcb1f3b9e8f8c3a2a5a3de244d830ad5c1feddc79b8432868|https://raw.githubusercontent.com/richzhang/PerceptualSimilarity/082bb24f84c091ea94de2867d34c4544f68e0963/lpips/weights/v0.1/vgg.pth
 vgg16-397923af.pth|$TORCH_HUB|397923af8e79cdbb6a7127f12361acd7a2f83e06b05044ddf496e83de57a5bf0|https://download.pytorch.org/models/vgg16-397923af.pth
