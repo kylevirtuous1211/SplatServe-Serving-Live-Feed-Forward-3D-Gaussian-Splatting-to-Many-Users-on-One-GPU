@@ -107,6 +107,35 @@ def elastic(cells, floors, admitted, newcomer=None, upgrade=True, margin=MARGIN)
     return accepted, base, load
 
 
+def hyperperiod(gaps):
+    """The least common multiple of the gaps, in frames: every user's releases repeat over it."""
+    frames = 1
+    for gap in gaps:
+        frames = frames * gap // math.gcd(frames, gap)
+    return frames
+
+
+def place(phases, gap, earliest, horizon):
+    """G28: the first release frame for a user with this gap, in [earliest, earliest + gap), chosen where the other
+    users' releases are fewest. phases: {rank: (gap, offset)} of the other users, offset = any release frame modulo
+    gap; horizon: a multiple of every gap (hyperperiod). Lowest score wins: the most releases already on one of the
+    frames the user would take; then the releases on those frames and their two neighbours (one ViT-S update takes
+    about one frame, 42 ms); then the delay."""
+    occupied = [0] * horizon
+    for other_gap, offset in phases.values():
+        for frame in range(offset % other_gap, horizon, other_gap):
+            occupied[frame] += 1
+    best = None
+    for first in range(earliest, earliest + gap):
+        frames = range(first % gap, horizon, gap)
+        score = (max(occupied[frame] for frame in frames),
+                 sum(occupied[frame - 1] + occupied[frame] + occupied[(frame + 1) % horizon] for frame in frames),
+                 first - earliest)
+        if best is None or score < best[0]:
+            best = (score, first)
+    return best[1]
+
+
 def summary(cells, floors, decisions, load):
     admitted = [(rank, model, gap) for rank, model, gap in decisions if model]
     meets = [rank for rank, model, gap in admitted if cells[model, gap]["quality"] >= floors[rank]]
