@@ -1966,6 +1966,9 @@ The bug checks passed; every run's ready lines matched its arm and no thread run
 - G16-G29's capacities assumed free frames. With issue #20's uploads the same ViT-L server serves 13, not 15: one user to the 16:9 depth input, one to the decode.
 - Where the decode runs matters for the tail, not the count: the GPU loop should not decode inline; a decode thread per release keeps the tail at `pre`'s.
 - Next: upload at the clip's aspect, or resize the depth input to 692x518 for any upload, to get the first user back; and a decode pool off the Python thread (a process or a native decoder) for the second.
+
+---
+
 ## G21 - One user sending 10 keyframes per second pushes all 10 other users past the 1 s SLO when the server serves the oldest update first; serving the users in turn keeps all 10 within 0.14 s p95, for 2% less throughput
 
 **Question.**
