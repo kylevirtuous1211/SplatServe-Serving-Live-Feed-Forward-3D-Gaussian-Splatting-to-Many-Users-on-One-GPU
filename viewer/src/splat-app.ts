@@ -6,6 +6,7 @@ import { mat4, vec3 } from 'wgpu-matrix';
 import { loadFromFile, loadFromURL, PLYObject, PrecisionMode } from './ply-loader.ts';
 import { loadGltfFromFile, loadGltfFromURL } from './gltf-loader.ts';
 import { loadSsuFromURL } from './ssu/ssu-loader.ts';
+import { startSsuPlayer } from './ssu/ssu-player.ts';
 import { isDebugInteractionEnabled, setupDebugInteractions } from './debug-interactions.ts';
 
 type ModelFormat = 'ply' | 'gltf' | 'ssu';
@@ -616,7 +617,12 @@ export default async function init(
             if (rendererParam) {
                 params.renderer = rendererParam as any;
             }
-            init(pointcloud);
+            await init(pointcloud);
+            // G28 Phase 4: replay recorded updates into the same buffers, one per second.
+            if (format === 'ssu' && paramsa.get('ssu_play')) {
+                startSsuPlayer(modelUrl, device, pointcloud, paramsa)
+                    .catch((err) => console.error('SSU replay failed:', err));
+            }
         }
     );
 
