@@ -1717,6 +1717,76 @@ The bug checks passed; every run's ready lines matched its plan.
 
 ---
 
+## G26 - Splitting the server into 2 or 3 processes serves 15 users at 1 Hz under time-slicing and under MPS, as one process does, for 4.5-4.6 GiB more per process; back to back the split runs 0.92-0.96x one process's rate, and past capacity its updates take 2-3x as long
+
+**Question.**
+Issue #7.
+With OptD a forward keeps the GPU busy only part of the time (G10: 78%), so GPU sharing between server processes might now add users where it added none to the released code (G5, G6).
+Does splitting the server into 2 or 3 processes, under time-slicing or under MPS, serve more users at 1 Hz than one process?
+Registered in plan mode, approved 2026-12-01.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (5493526), as approved in plan mode; P3 was set from two dry runs (about 4.5 GB per server process) before any timed run.
+- `bench/capacity.py sweep --servers k` (5493526): k server processes, each in its own container (as G6's users were); server i serves the users with rank % k == i, each user keeping the phase of its global rank, each server writing its own users' logs. `--mps` starts the user-level MPS daemon with no limits (G6).
+- Every server is G22's configuration: OptD with pinned frames, ViT-L depth (`--batch 1 --cache --bf16 --nosync --no-checkpointing --graphs --depth-bf16 --pinned-inputs`), compile off.
+- Arms: `p1` (one server, the matched control), `ts2`, `ts3` (2 and 3 servers, the driver's time-slicing), `mps2`, `mps3` (2 and 3 servers under MPS).
+- Step 0: back to back, one user per server (`--n k --period 0 --max-updates 20 --warmup 3`), arms interleaved, 2 repeats; the aggregate rate is all updates over the span from the first start to the last end.
+- Step 1: G16's 1 Hz protocol (period 1 s, phases evenly staggered, 60 s, 3 warm-ups; SLO p95 <= 1 s, 60/60, no OOM), N from 13, arms interleaved per N and repeat, 2 repeats, G2's stopping rule per arm; capacity = the largest N where both repeats pass.
+- Bug checks, exit 3 on failure: every timed run's ready lines carry its arm's server count and each user's server index (rank % k), and a run with k servers shows k distinct server PIDs.
+- Run 2026-12-01 03:18Z-15:41Z at 5493526 (every `meta.json`, not dirty), default clocks; 60 kept runs. Step 0's `mps3` r2 was contaminated 9 times (another project's vLLM jobs, then this project's G27 runner, which I let wait for the GPU while starting this one) and moved to `_redo`; it ran clean at 13:59Z, and step 1 ran 13:59-15:41Z alone. The 60 kept runs have `foreign_procs` empty.
+
+**Command.**
+```
+bash experiments/capacity/run_G26_multi-server.sh           # resumable
+bash experiments/capacity/run_G26_multi-server.sh metrics   # re-derives outputs/capacity/G26/metrics.json
+```
+
+**Result.**
+The bug checks passed; every run's ready lines matched its arm, with k distinct server PIDs.
+
+Step 0, back to back, one user per server:
+
+| arm | updates/s, r1, r2 | against `p1` | median service (ms) |
+|---|---|---|---|
+| `p1` | 16.72, 16.60 | 1.000 | 59.7 |
+| `ts2` | 15.27, 15.28 | 0.917 | 130.7 |
+| `ts3` | 15.23, 15.33 | 0.917 | 194-197 |
+| `mps2` | 15.97, 16.17 | 0.965 | 122-126 |
+| `mps3` | 15.56, 15.71 | 0.938 | 191-193 |
+
+Step 1, 1 Hz:
+
+| arm | capacity | worst p95 at N = 13, 15 (s) | N = 16: worst p95 (s), median service (ms), updates/s | whole-GPU MiB at N = 15 |
+|---|---|---|---|---|
+| `p1` | **15** | 0.062; 0.066 | 1.73-1.89, 64, 15.5 | 4,858 |
+| `ts2` | **15** | 0.063; 0.066-0.067 | 5.48-5.67, 139, 14.5 | 9,453 |
+| `ts3` | **15** | 0.063; 0.066-0.067 | 10.9-11.1, 207, 14.5-14.6 | 14,162 |
+| `mps2` | **15** | 0.063-0.064; 0.067 | 2.01-2.14, 80-116, 15.4-15.5 | 9,478 |
+| `mps3` | **15** | 0.064; 0.067 | 5.69-6.25, 115-181, 15.1-15.2 | 14,183 |
+
+- **Every arm serves 15 users** and fails at 16 in both repeats; at N <= 15 the worst p95 is within 0.005 s of `p1`'s in every arm.
+- **Back to back, splitting the server loses throughput**: time-slicing 0.917x, MPS 0.94-0.96x of one process. Each process's update takes about k times as long, so the processes take turns on the GPU rather than overlapping.
+- **Past capacity, more processes degrade faster**: at N = 16 the median service is 64 ms with one process, 139 ms with two and 207 ms with three under time-slicing, and the worst p95 1.7-1.9 s against 5.5-11.1 s.
+- **Each extra server process holds 4.5-4.6 GiB** (4,595-4,710 MiB at equal N): its own weights, CUDA context and graphs. The MPS daemon itself holds 30 MiB.
+
+**Null.**
+`p1`: the same server code with one process, interleaved with every arm at every N and repeat.
+
+**Against the predictions registered in the runner header.**
+- P1 step 0 rate against `p1`: `ts2`, `ts3` 0.85-1.00x; `mps2`, `mps3` 0.95-1.10x; refuted if any arm >= 1.15x: **not refuted**; time-slicing inside (0.917, 0.917), MPS 0.965 inside and `mps3` 0.938 just below.
+- P2 capacity `p1` 15 (14-15), `ts` 13-15, `mps` 14-16, refuted if any multi-process arm serves more than `p1` + 1: **holds** (15 in every arm).
+- P3 each extra server adds 3.5-5.0 GB at equal N: **holds** (4.8-4.9 GB, 4,595-4,710 MiB).
+- P4 worst p95 at N = 13: `p1` <= 0.08 s, others <= 0.30 s: **holds** (0.062; 0.063-0.064).
+
+**Cost.**
+1 h 42 min wall clock for step 1 (13:59-15:41Z), about 10 min for step 0's kept runs; the lab's own GPU, no charge.
+
+**What it overturns.**
+- Nothing new about GPU sharing: as on the released code (G5, G6), several processes on one GPU serve no more users than one; with OptD's server the single process already keeps the GPU 92-93% busy at capacity, and the processes take turns rather than fill each other's gaps.
+- For isolation it is not free either: a process per tenant costs 4.5-4.6 GiB each and, past capacity, every tenant's updates slow 2-3x together; one process with admission control (G19) keeps the admitted users at their latency instead.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
