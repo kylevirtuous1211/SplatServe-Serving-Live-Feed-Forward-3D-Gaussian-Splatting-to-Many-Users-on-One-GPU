@@ -5,13 +5,15 @@
 import { mat4, vec3 } from 'wgpu-matrix';
 import { loadFromFile, loadFromURL, PLYObject, PrecisionMode } from './ply-loader.ts';
 import { loadGltfFromFile, loadGltfFromURL } from './gltf-loader.ts';
+import { loadSsuFromURL } from './ssu/ssu-loader.ts';
 import { isDebugInteractionEnabled, setupDebugInteractions } from './debug-interactions.ts';
 
-type ModelFormat = 'ply' | 'gltf';
+type ModelFormat = 'ply' | 'gltf' | 'ssu';
 
 function detectFormat(filename: string): ModelFormat {
     const lower = filename.toLowerCase();
     if (lower.endsWith('.glb') || lower.endsWith('.gltf')) return 'gltf';
+    if (lower.endsWith('.ssu')) return 'ssu';   // G28: a StreamSplat update (SSU1)
     return 'ply';
 }
 import { ReorderMethod, normalizeReorder } from './reorder-types';
@@ -494,7 +496,9 @@ export default async function init(
         onResetCamera: () => resetCamera?.(),
     });
     const model_url = paramsa.get('model_url');
-    const camera_url = paramsa.get('camera_url') ?? 'scenes/bicycle/cameras.json';
+    // G28: an SSU1 update uses StreamSplat's fixed camera unless the URL names another.
+    const camera_url = paramsa.get('camera_url')
+        ?? (model_url?.toLowerCase().endsWith('.ssu') ? 'ssu/cameras.json' : 'scenes/bicycle/cameras.json');
     const sh_degree_param = paramsa.get('clip_sh_degree') ?? '3';
     // URL sort method name (supports 'morton'; use 'none'/'0'/'false' to disable)
     const reorderParam = paramsa.get('sort') ?? null;
@@ -604,7 +608,9 @@ export default async function init(
         (pointcloud) => init(pointcloud),
         async (modelUrl, shDegree, reorder, rendererParam) => {
             const format = detectFormat(modelUrl);
-            const pointcloud = format === 'gltf'
+            const pointcloud = format === 'ssu'
+                ? await loadSsuFromURL(modelUrl, device, paramsa)
+                : format === 'gltf'
                 ? await loadGltfFromURL(modelUrl, device, shDegree, reorder)
                 : await loadFromURL(modelUrl, device, shDegree, reorder, plyPrecisionParam);
             if (rendererParam) {

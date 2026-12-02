@@ -1,0 +1,64 @@
+// Loads one SSU1 update (a StreamSplat update) into the same PLYObject the PLY loader returns,
+// so WebSplatter's renderers draw it unchanged. All conversion rules are in ./ssu.ts.
+//
+// URL parameters (all optional):
+//   ssu_t=1          time to draw, 0 = older keyframe, 1 = newer keyframe (StreamSplat's keyframe PSNR is at 0 and 1)
+//   ssu_only=all     all | older | newer: draw both keyframes' Gaussians or one half
+//   ssu_depth=0.01   depth squash; 1 keeps StreamSplat's depths for a 2.5D look when you move the camera
+import type { PLYObject } from '../ply-loader';
+import { log } from '../utils/simple-console';
+import { PadTo4Bytes } from '../utils/util';
+import { parseSsu, evaluateAt, GS_STRIDE, SH_STRIDE, DEPTH_SQUASH, type EvaluateOptions } from './ssu';
+
+export function ssuOptionsFromUrl(params: URLSearchParams): { t: number } & EvaluateOptions {
+    return {
+        t: parseFloat(params.get('ssu_t') ?? '1'),
+        only: (params.get('ssu_only') ?? 'all') as EvaluateOptions['only'],
+        depthSquash: parseFloat(params.get('ssu_depth') ?? String(DEPTH_SQUASH)),
+    };
+}
+
+export async function loadSsuFromURL(url: string, device: GPUDevice, params: URLSearchParams): Promise<PLYObject> {
+    const opts = ssuOptionsFromUrl(params);
+    log(`loading SSU1 update from URL... : ${url}`);
+    const t0 = performance.now();
+    const response = await fetch(url, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`Failed to fetch ${url}: ${response.status} ${response.statusText}`);
+    const buffer = await response.arrayBuffer();
+    const t1 = performance.now();
+
+    const update = parseSsu(buffer);
+    const t2 = performance.now();
+    const ev = evaluateAt(update, opts.t, opts);
+    const t3 = performance.now();
+
+    const h = update.header;
+    log(`📦 SSU1 ${h.format}, user ${h.user}, keyframe ${h.keyframe}, ${h.count} Gaussians, ${(buffer.byteLength / 1e6).toFixed(2)} MB`);
+    log(`⏱️ fetch ${(t1 - t0).toFixed(1)} ms, parse ${(t2 - t1).toFixed(1)} ms, evaluate at t=${opts.t} ${(t3 - t2).toFixed(1)} ms`);
+    log(`🙈 ${ev.hidden} Gaussians outside StreamSplat's depth range, not drawn; showing ${opts.only}`);
+
+    const gaussian_3d_buffer = device.createBuffer({
+        label: 'ssu 3d gaussians data buffer',
+        size: PadTo4Bytes(ev.gaussian.byteLength),
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.STORAGE,
+    });
+    device.queue.writeBuffer(gaussian_3d_buffer, 0, ev.gaussian);
+    const sh_buffer = device.createBuffer({
+        label: 'ssu spherical harmonics data buffer',
+        size: PadTo4Bytes(ev.sh.byteLength),
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.STORAGE,
+    });
+    device.queue.writeBuffer(sh_buffer, 0, ev.sh);
+
+    return {
+        sh_degree: 0,
+        num_points: ev.numPoints,
+        ply_precision: 'f32',   // f16 would round StreamSplat's small covariances (about 1e-5) badly
+        gaussian_3d_buffer,
+        sh_buffer,
+        gaussian_cpu: ev.gaussian,
+        sh_cpu: ev.sh,
+        gs_stride: GS_STRIDE,
+        sh_stride: SH_STRIDE,
+    };
+}
