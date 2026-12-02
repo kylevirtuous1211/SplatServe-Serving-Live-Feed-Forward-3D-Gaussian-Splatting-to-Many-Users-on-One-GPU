@@ -6,7 +6,8 @@
                                    called one by one so that depth(..., bf16=True) (G16, davis_eval.py depth
                                    --bf16) can run the depth model alone under bf16 autocast and interpolate in
                                    fp32, as bench/capacity.py's --depth-bf16 server does; with bf16 off the
-                                   computation is the Predictor's.
+                                   computation is the Predictor's. model_name (G23, davis_eval.py depth --model)
+                                   picks the Depth Anything V2 size.
   psnr <output-dir> <gap> <json> : PSNR of each rendered keyframe against its input keyframe, read from the two
                                    videos splat_inference.py writes (keyframe i is render frame i * gap).
   checks <output-dir> <gap> <frames-dir> : bug checks on psnr, added after G4 missed its gate: the mean PSNR at
@@ -17,12 +18,14 @@ import json, sys
 from pathlib import Path
 
 
-def depth(frames_dir, depth_dir, bf16=False):
+def depth(frames_dir, depth_dir, bf16=False, model_name="vitl"):
     import cv2, numpy as np, torch, torch.nn.functional as functional, torchvision.transforms as transforms
     from PIL import Image
     from configs.options import Options
     from preprocess_depth_davis import Predictor, resize_to_multiple_of_14, resize_to_shorter_side
-    model = Predictor(Options()).to("cuda").eval()
+    options = Options()
+    options.depth_model_name = model_name  # G23: vitb or vits instead of the released vitl
+    model = Predictor(options).to("cuda").eval()
     to_tensor = transforms.ToTensor()
     Path(depth_dir).mkdir(parents=True, exist_ok=True)
     frames = sorted(Path(frames_dir).glob("*.jpg"))
