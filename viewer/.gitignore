@@ -29,3 +29,7 @@ scenes/
 # Build output for GitHub Pages
 docs/
 dist-release/
+
+# G28: generated fake StreamSplat updates (ssu/fake-ssu.mjs) and recorded .ssu files
+public/ssu/fake*/
+public/ssu/rec*/
