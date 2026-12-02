@@ -173,6 +173,23 @@ def upload_keyframes(inputs, indices, pinned=False):
     return rgb, torch.stack([depth_inputs[index] for index in indices]).cuda()
 
 
+def jpeg_depth_size(height, width):
+    """G30: the depth model's input size for a height x width keyframe, as load_streamsplat_inputs sizes it (shorter
+    side 518, both sides rounded to a multiple of 14): (h, w)."""
+    scale = 518 / min(height, width)
+    return round(height * scale / 14) * 14, round(width * scale / 14) * 14
+
+
+def decode_keyframe(data, depth_hw, device):
+    """G30: one uploaded JPEG (uint8 bytes) to the model's uint8 pixels [3, H, W] and the depth model's [3, h, w],
+    decoded and resized on device ("cpu" or "cuda"); bilinear, as load_streamsplat_inputs resizes."""
+    import torch, torch.nn.functional as functional
+    from torchvision.io import decode_jpeg
+    rgb = decode_jpeg(data, device=device)
+    pixels = functional.interpolate(rgb[None].float(), size=depth_hw, mode="bilinear", align_corners=False)[0]
+    return rgb, pixels.round_().clamp_(0, 255).to(torch.uint8)
+
+
 def disparity_of(inputs, pixels, bf16=False):
     """Depth Anything disparity for upload_keyframes' pixels, at the model's size, min-maxed to 0..255 per frame:
     [B, 1, H, W]. Waits on nothing, so a CUDA graph can hold it. bf16 (--depth-bf16, G16) runs the depth model
@@ -254,6 +271,19 @@ def setup_streamsplat_server(args):
     models = sorted({name for name, _ in plan})
     inputs = load_streamsplat_inputs(argparse.Namespace(**{**vars(args), "depth_model": models[0]}))
     model, depth_model, _, _, model_inputs, _ = inputs
+    upload = getattr(args, "upload", "orig")
+    if upload != "orig":  # G30: every keyframe arrives as a JPEG of the model's 512x288 frame (issue #20)
+        from torchvision.io import encode_jpeg
+        jpegs = [encode_jpeg(frame.contiguous(), quality=args.jpeg_quality) for frame in model_inputs]
+        depth_hw = jpeg_depth_size(*model_inputs[0].shape[1:])
+        decoded = [decode_keyframe(data, depth_hw, "cpu") for data in jpegs]  # what every arm's pixels are
+        inputs[4][:] = [rgb for rgb, _ in decoded]
+        inputs[5][:] = [pixels for _, pixels in decoded]
+        if upload in ("cpu", "thread"):  # page-locked staging buffers the decoded frame is copied into, as G22's
+            import torch as _torch
+            stage = [_torch.empty_like(decoded[0][0]).pin_memory(), _torch.empty_like(decoded[0][1]).pin_memory()]
+        from concurrent.futures import Future
+        ready, base, going = {}, [0] * args.n, []  # --upload thread: (rank, j) -> Future of the decoded frame
     pinned = getattr(args, "pinned_inputs", False)
     if pinned:  # G22: the clip's frames in page-locked memory, as a server would receive them into pinned buffers
         for frames in inputs[4:6]:
@@ -304,7 +334,26 @@ def setup_streamsplat_server(args):
                     previous[rank] = row_of(features, slot, len(unprimed) > 1)
                     consumed[rank] += 1
             depth_start = time.time()
-            rgb, pixels = upload_keyframes(inputs, [clip_index(rank) for rank in ranks], pinned)
+            decode_seconds = None
+            if upload in ("orig", "pre"):
+                rgb, pixels = upload_keyframes(inputs, [clip_index(rank) for rank in ranks], pinned)
+            elif upload == "gpu":  # nvJPEG on the GPU, resize there; only the compressed bytes cross PCIe
+                rgb, pixels = decode_keyframe(jpegs[clip_index(ranks[0])], depth_hw, "cuda")
+                rgb, pixels = rgb[None].float().div_(255), pixels[None]
+            else:  # cpu: decode here, in the GPU loop; thread: take the decode the release started (wait if unfinished)
+                rank = ranks[0]
+                begin = time.time()
+                if upload == "thread" and going:  # before go (first keyframes, warm-ups) no thread decodes
+                    index, frame = ready.setdefault((rank, consumed[rank] - base[rank]), Future()).result()
+                    if index != clip_index(rank):  # the thread decoded another frame than this update takes: a bug
+                        raise RuntimeError(f"user {rank}: decoded clip frame {index}, the update takes {clip_index(rank)}")
+                else:
+                    frame = decode_keyframe(jpegs[clip_index(rank)], depth_hw, "cpu")
+                decode_seconds = time.time() - begin
+                stage[0].copy_(frame[0])
+                stage[1].copy_(frame[1])
+                rgb = stage[0].cuda(non_blocking=True)[None].float().div_(255)
+                pixels = stage[1].cuda(non_blocking=True)[None]
             disparity = depths[plan[ranks[0]][0]](pixels)  # batch 1 when the plan mixes models
             torch.cuda.synchronize()
             depth_seconds = time.time() - depth_start
@@ -313,7 +362,8 @@ def setup_streamsplat_server(args):
         for slot, rank in enumerate(ranks):  # a graph's buffers are overwritten by its next replay, so always copy
             previous[rank] = row_of(features, slot, graphs or len(ranks) > 1)
             consumed[rank] += 1
-        return {"gaussians": pred_gs["xyz"].shape[1], "service_depth": depth_seconds}, pred_gs
+        return {"gaussians": pred_gs["xyz"].shape[1], "service_depth": depth_seconds,
+                **({"service_decode": decode_seconds} if upload != "orig" else {})}, pred_gs
 
     def step(ranks):
         with torch.no_grad():
@@ -342,8 +392,18 @@ def setup_streamsplat_server(args):
     def skip(rank, count):  # --latest-wins (G19): the user's next update takes the keyframe count clip frames later
         consumed[rank] += count
 
+    def mark_go():  # --upload thread: update j of a user after go takes clip frame (rank * 7 + base + j)
+        base[:] = consumed[:]
+        going.append(True)
+
+    def prefetch(rank, j):  # --upload thread: decode update j's keyframe now (called at its release)
+        index = (rank * 7 + base[rank] + j) % len(model_inputs)
+        ready.setdefault((rank, j), Future()).set_result((index, decode_keyframe(jpegs[index], depth_hw, "cpu")))
+
     chosen = cached_step if getattr(args, "cache", False) else step
     chosen.skip = skip
+    if upload == "thread":
+        chosen.mark_go, chosen.prefetch = mark_go, prefetch
     return chosen, tensor_bytes(model, *[entry[1] for entry in by_model.values()])
 
 
@@ -443,6 +503,7 @@ def serve(args):
                  depth_bf16=getattr(args, "depth_bf16", False),  # what the server itself received
                  admission=admission, latest_wins=latest_wins, stream=stream,
                  pinned_inputs=getattr(args, "pinned_inputs", False), depth_model=user_plan(args)[rank][0],
+                 upload=getattr(args, "upload", "orig"),
                  period=user_plan(args)[rank][1], servers=servers, server_index=index)
         Path(args.barrier, f"ready.{index}").touch()
         go = Path(args.barrier, "go")
@@ -459,6 +520,16 @@ def serve(args):
 
         def release(rank):
             return origin[rank] + done[rank] * periods[rank]
+
+        if getattr(args, "upload", "orig") == "thread":  # G30: each keyframe is decoded on its own thread at release
+            step.mark_go()
+            schedule = sorted((origin[rank] + j * periods[rank], rank, j) for rank in own for j in range(last[rank] + 1))
+
+            def decoder():
+                for at, rank, j in schedule:
+                    time.sleep(max(0.0, at - time.time()))
+                    step.prefetch(rank, j)
+            threading.Thread(target=decoder, daemon=True).start()
 
         while active:
             now = time.time()
@@ -793,6 +864,7 @@ def summarise(run, args, procs, t_go):
             **({"batch": args.batch, "cache": args.cache, "bf16": args.bf16, "nosync": args.nosync, "checkpointing": args.checkpointing, "graphs": args.graphs, "depth_bf16": args.depth_bf16,
                 "admission": args.admission, "admission_margin": args.admission_margin, "latest_wins": args.latest_wins,
                 "stream": args.stream, "pinned_inputs": args.pinned_inputs, "depth_model": args.depth_model,
+                "upload": args.upload, "jpeg_quality": args.jpeg_quality,
                 "servers": args.servers, "elastic": bool(args.elastic), "upgrade": args.upgrade,
                 "join_every": args.join_every, "lifetime": args.lifetime, "phase": args.phase,
                 "join_jitter": args.join_jitter, "join_seed": args.join_seed} if args.batch else {}),
@@ -841,6 +913,7 @@ def sweep(args):
                  "--latest-wins" if args.latest_wins else "--no-latest-wins",
                  "--stream", args.stream, "--stream-port", args.stream_port, "--record-users", args.record_users,
                  "--pinned-inputs" if args.pinned_inputs else "--no-pinned-inputs", "--depth-model", args.depth_model,
+                 "--upload", args.upload, "--jpeg-quality", args.jpeg_quality,
                  *(["--plan", args.plan] if args.plan else []), "--servers", args.servers,
                  *(["--elastic", args.elastic, "--floors", args.floors, "--join-every", args.join_every,
                     "--upgrade" if args.upgrade else "--no-upgrade", "--lifetime", args.lifetime,
@@ -964,6 +1037,11 @@ def main():
     parser.add_argument("--lifetime", type=float, default=0.0, help="with --elastic: seconds a user stays; 0 = to the end")
     parser.add_argument("--upgrade", action=argparse.BooleanOptionalAction, default=True,
                         help="with --elastic: spend the budget left above the floors on higher keyframe rates")
+    parser.add_argument("--upload", choices=["orig", "pre", "cpu", "thread", "gpu"], default="orig",
+                        help="with --batch 1 --cache (G30): orig = frames from the video, pre-resized (as G16-G29); "
+                             "the others take each keyframe as a 512x288 JPEG: pre = decoded at load, cpu = decoded in "
+                             "the GPU loop, thread = decoded on its own thread at release, gpu = decoded with nvJPEG")
+    parser.add_argument("--jpeg-quality", type=int, default=90, help="with --upload: the JPEG quality the keyframes use")
     parser.add_argument("--phase", action=argparse.BooleanOptionalAction, default=False,
                         help="with --elastic: place each user's releases on the frame where the others' are fewest (G29)")
     parser.add_argument("--join-jitter", type=float, default=0.0,
@@ -999,6 +1077,8 @@ def main():
         parser.error("--admission and --latest-wins need --batch")
     if args.pinned_inputs and not (args.batch and args.cache):
         parser.error("--pinned-inputs needs --batch and --cache")
+    if args.upload != "orig" and not (args.batch == 1 and args.cache and not args.elastic and not args.latest_wins):
+        parser.error("--upload needs --batch 1 --cache, without --elastic or --latest-wins")
     if args.elastic and not (args.batch == 1 and args.cache and args.floors and not args.admission and not args.plan
                              and not args.latest_wins and args.stream == "off" and args.servers == 1):
         parser.error("--elastic needs --batch 1 --cache --floors and none of --admission, --plan, --latest-wins, --stream, --servers")
