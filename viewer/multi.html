@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Multi-user viewer</title>
+  <style>
+    :root {
+      --bg: #111418; --panel: #1b1f24; --line: #2c3238; --text: #e6e9ec; --muted: #8b949e;
+      --ok: #3fb950; --warn: #d29922; --bad: #f85149; --bar: #388bfd;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, sans-serif; }
+    #app { display: grid; grid-template-columns: 1fr 320px; gap: 12px; padding: 12px; height: 100vh; }
+    #grid { display: grid; grid-template-columns: 1fr 1fr; grid-auto-rows: 1fr; gap: 8px; min-height: 0; }
+    .cell { position: relative; background: #000; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+    .cell iframe { width: 100%; height: 100%; border: 0; display: block; }
+    .cell .tag { position: absolute; top: 6px; left: 8px; padding: 2px 8px; border-radius: 4px;
+                 background: rgba(0,0,0,0.65); font: 12px ui-monospace, monospace; pointer-events: none; }
+    #dash { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px; overflow-y: auto; }
+    h1 { font-size: 15px; margin: 0 0 4px; }
+    h2 { font-size: 13px; margin: 16px 0 6px; color: var(--muted); font-weight: 600; }
+    .note { font-size: 12px; color: var(--warn); }
+    .big { font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .unit { font-size: 13px; color: var(--muted); margin-left: 4px; }
+    .row { display: grid; grid-template-columns: 52px 1fr 64px; align-items: center; gap: 8px; margin: 4px 0;
+           font-variant-numeric: tabular-nums; }
+    .track { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; }
+    .fill { height: 100%; background: var(--bar); }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    th, td { text-align: right; padding: 3px 4px; border-bottom: 1px solid var(--line); }
+    th:first-child, td:first-child { text-align: left; }
+    th { color: var(--muted); font-weight: 500; font-size: 12px; }
+    @media (max-width: 900px) { #app { grid-template-columns: 1fr; height: auto; } #grid { height: 70vh; } }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div id="grid"></div>
+    <aside id="dash">
+      <h1>Server</h1>
+      <div class="note" id="fake-note">模擬數據：server 還沒提供狀態，數字是照 Kyle 報告的量級產生的</div>
+      <h2>服務中的使用者</h2>
+      <div><span class="big" id="users">–</span><span class="unit">人</span></div>
+      <h2>GPU 記憶體</h2>
+      <div><span class="big" id="mem">–</span><span class="unit">MiB</span></div>
+      <h2>每位使用者的 p95 延遲（SLO 1 s）</h2>
+      <div id="p95"></div>
+      <h1 style="margin-top:20px">瀏覽器（實測）</h1>
+      <h2>每個畫面套用一包的時間</h2>
+      <table>
+        <thead><tr><th>使用者</th><th>keyframe</th><th>最近 ms</th><th>p50 ms</th></tr></thead>
+        <tbody id="viewers"></tbody>
+      </table>
+    </aside>
+  </div>
+  <script type="module" src="/src/ssu/multi-view.ts"></script>
+</body>
+</html>
