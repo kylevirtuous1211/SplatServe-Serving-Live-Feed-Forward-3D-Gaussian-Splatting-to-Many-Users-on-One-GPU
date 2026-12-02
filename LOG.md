@@ -1334,6 +1334,81 @@ With 1 Hz keyframes, latest-wins alone cannot meet a 1 s p95: its served latency
 
 ---
 
+## G21 - One user sending 10 keyframes per second pushes all 10 other users past the 1 s SLO when the server serves the oldest update first; serving the users in turn keeps all 10 within 0.14 s p95, for 2% less throughput
+
+**Question.**
+Issue #5's first step: does one user who sends keyframes faster than the others delay them on G16's one-process server, and does serving the users round-robin keep the others within the SLO?
+Plan `misty-painting-summit`, approved in plan mode on 2026-11-29.
+Registered and run as G19 in PR #13; renamed G21 because PR #10 had taken G19 for admission control.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header, committed before any run (b86615d, as G19, in PR #13).
+- Both attempts ran the server at b86615d, on `develop` before PR #10.
+  This branch puts the same change on top of #10 (e4ba312); with #10's two switches off, #10 adds only skipped checks to the server loop, and both CPU bug checks pass on it, but the runs were not repeated there.
+- G16's `depthbf16` server (batch 1, `--cache --bf16 --nosync --no-checkpointing --graphs --depth-bf16`, compile off), 10 normal users at 1 Hz with evenly staggered phases, 60 s, 3 warm-ups, SLO p95 <= 1.0 s with every expected update.
+- A heavy user (rank 0, `--heavy-period 1/r`) sends r = 0 (absent), 2, 5 or 10 keyframes per second.
+- Two arms on the same server code, differing only in `--policy` (2f76cd7): `fifo`, oldest release first, the server as it was and the matched control; `rr`, users with a released update take turns.
+- Every update costs about the same, so deficit round-robin is round-robin here; EDF orders like `fifo` when every user has the same SLO.
+- Arms interleaved at every point, 2 repeats (n = 2).
+- Bug checks: `probes/scheduler_check.py` on the CPU (fixed orders, then a simulated server where `rr` must keep the round-robin invariant and `fifo` must break it); every run's ready lines carry its policy and periods; every `rr` run keeps the invariant.
+- Two attempts, the same commit and command:
+  - first, 2026-11-29 14:03-15:03Z, while another project's CPU-only sweep kept 20-29 processes busy on the 32 cores (load average 30-36);
+  - second, 23:12-23:42Z, after the load average had stayed below 8 for 10 minutes and G16's step 0 had come back within 5% (load average at most 13.5 during the run).
+- The second attempt is the result; the first is reported below, because it ran a slower server than the one registered.
+
+**Command.**
+```
+bash experiments/isolation/run_G21_heavy-user-round-robin.sh                    # the run
+bash experiments/isolation/run_G21_heavy-user-round-robin.sh metrics            # every number in the table, from outputs/isolation/G21
+G21_OUT=outputs/isolation/G21-cpu-loaded bash experiments/isolation/run_G21_heavy-user-round-robin.sh metrics   # the first attempt
+python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["points"]; print(*sorted({(r, p, round(v["svc_p50_mean"]*1e3), round(v["gpu_util_mean"])) for r in m for p in m[r] for v in m[r][p].values()}, key=lambda t: (float(t[0]), t[1])))' outputs/isolation/G21/metrics.json   # service p50 (ms) and GPU use per run
+# G16's step 0 (reproduce.sh smoke's measure line, into another directory), then updates/s, service and depth p50 (ms) per run:
+python3 -c 'import json,glob; [print(d, round(len(r)/(max(x["end"] for x in r)-min(x["start"] for x in r)),2), round(u["svc_p50"]*1e3,1), round(u["svc_depth_p50"]*1e3,1)) for d in sorted(glob.glob("outputs/isolation/G21/step0-idle/step0/*_r?")+glob.glob("outputs/isolation/G21-cpu-loaded/backtoback/*")) for r in [[x for f in glob.glob(d+"/user*.jsonl") for x in map(json.loads,open(f)) if x["event"]=="update"]] for u in [json.load(open(d+"/summary.json"))["users"][0]]]'
+```
+
+**Result.**
+The bug checks passed: the CPU check (simulated `rr` 0 violations, `fifo` 183), every ready line, and 0 violations in every `rr` run.
+No run was contaminated and none was redone in the second attempt; the service p50 was 60-65 ms in every run, G16's 60-62 ms.
+
+Worst p95 over the 10 normal users (s), how many of them miss the SLO, and total updates served per second (r1, r2):
+
+| r | `fifo` worst p95 | `fifo` miss | `rr` worst p95 | `rr` miss | `rr` / `fifo` worst p95 | `fifo` served/s | `rr` served/s |
+|---|---|---|---|---|---|---|---|
+| 0 | 0.069, 0.069 | 0, 0 | 0.069, 0.070 | 0, 0 | 1.01x | 10.00, 10.00 | 10.00, 10.00 |
+| 2 | 0.113, 0.104 | 0, 0 | 0.117, 0.112 | 0, 0 | 1.06x | 12.00, 12.00 | 12.00, 12.00 |
+| 5 | 0.257, 0.208 | 0, 0 | 0.132, 0.133 | 0, 0 | 0.57x | 15.00, 15.00 | 14.97, 14.97 |
+| 10 | 13.55, 14.38 | 10, 10 | 0.138, 0.133 | 0, 0 | 0.010x | 15.63, 15.33 | 15.20, 15.08 |
+
+- At r = 10 demand is 20 updates/s against G16's 15.71 back to back, so the server falls behind under both arms.
+- Under `fifo` the heavy user's backlog is always the oldest, so it takes 7.70 and 7.55 updates/s, above its max-min fair share (5.63 and 5.33), and every normal user waits behind it; `fifo` broke the round-robin invariant 3,979 and 3,901 times.
+- Under `rr` the heavy user gets 5.20 and 5.08 updates/s, its fair share, and only its own backlog grows: its p95 is 27.1 and 28.0 s against 13.1 and 14.0 s under `fifo`.
+- The normal users' worst p95 under `rr` still rises from 0.069 s at r = 0 to 0.135 s at r = 10 (1.95x): each of them can wait behind one heavy update, so the isolation is bounded, not complete.
+- At r = 5 (15 updates/s, 0.95 of the back-to-back rate) both arms pass; `fifo`'s worst p95 is 1.75x `rr`'s.
+- Jain's index over served / fair share: 0.963 and 0.954 under `fifo` at r = 10 while all 10 normal users miss the SLO, and 1.000 under `rr` by construction (the fair shares are computed from what was served). It does not separate the arms, as registered.
+
+The first attempt, under the CPU sweep:
+- The server ran 84-88 ms per update, about G16's `fast` arm (84 ms), and GPU use at saturation was 58-65% against 90-93% in the second attempt.
+- One `depthbf16` user back to back gave 11.77 updates/s (service 83.9 ms, depth stage 51.1 ms) at load average 30, and 11.65 at about 22; after the sweep ended, 15.61 and 15.49 (61.5 and 62.9 ms, depth 27.4 and 29.2 ms), -1.0% from G16, and `fast` 11.34 and 11.56, -1.7%.
+- So the slowdown came from the machine, not from the policy code: the same default server was as slow under the same load, and `bench/capacity.py`'s change (2f76cd7) touches only the order of the users. Why CPU load slows the depth stage in particular was not tested.
+- With the server near 11.7 updates/s, r = 2 (12 updates/s) already exceeded it: `fifo` failed at r = 2, 5 and 10 (all 10 normal users missing, worst p95 2.6-27.8 s), and `rr` passed at every r (worst p95 0.18-0.31 s).
+- The contamination check (`foreign_procs`) sees only GPU compute processes, so it passed every one of these runs.
+
+**Against the predictions registered in the runner header (second attempt).**
+- P1 at r = 0 and 2 both arms meet the SLO and the worst p95 differs by at most 30%: **holds** (1.01x and 1.06x). In the first attempt it was refuted at r = 2, by the slower server.
+- P2 at r = 10 all 10 normal users miss the SLO under `fifo`: **holds**, in both repeats.
+- P3 at r = 10 all 10 normal users meet the SLO under `rr`: **holds** (worst p95 0.138 and 0.133 s).
+- P4 served/s differs by less than 5% at every r: **holds**; the largest gap is at r = 10, where `rr` serves 2.2% fewer (15.14 against 15.48, mean of 2). The gap is not attributed.
+
+**Cost.**
+About 95 GPU minutes over both attempts and the checks, and an 8-hour wait for the CPU; the lab's own machine, no charge.
+
+**What it overturns.**
+- No measured number.
+- It scopes G16's capacity of 14: that holds only when every user sends at 1 Hz. Under the `fifo` server, 10 users at 1 Hz and one at 10 Hz, 11 users in all, put all 10 past the SLO.
+- A run whose `foreign_procs` is empty can still be slowed by CPU load from other jobs (service 84 against 62 ms here); the runners do not check for it.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
