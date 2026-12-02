@@ -116,7 +116,7 @@ def hyperperiod(gaps):
 
 
 def place(phases, gap, earliest, horizon):
-    """G28: the first release frame for a user with this gap, in [earliest, earliest + gap), chosen where the other
+    """G29: the first release frame for a user with this gap, in [earliest, earliest + gap), chosen where the other
     users' releases are fewest. phases: {rank: (gap, offset)} of the other users, offset = any release frame modulo
     gap; horizon: a multiple of every gap (hyperperiod). Lowest score wins: the most releases already on one of the
     frames the user would take; then the releases on those frames and their two neighbours (one ViT-S update takes

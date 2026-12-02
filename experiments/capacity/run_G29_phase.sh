@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# G28 (LOG.md), issue #6. In G27 every release fell on one of two instants per second (joins at whole seconds,
+# G29 (LOG.md), issue #6. In G27 every release fell on one of two instants per second (joins at whole seconds,
 # periods that divide whole seconds), so up to 20 updates queued at once: worst p95 0.88 s at the floors and 1.00 s
 # with upgrades, one saturated run failing, at a planned load <= 0.885 that G25 held at 0.10 s with staggered phases.
 # Does choosing each user's phase (the frame of its first release) where the others' releases are fewest bring the
@@ -41,12 +41,12 @@
 #   P5 time-weighted quality above the floor equal between phase and no-phase arms within 0.02 dB (reported);
 #      a newcomer's first keyframe waits 0-2 s (one period at most) with phase, mean reported.
 #
-# Usage: bash experiments/capacity/run_G28_phase.sh           (resumable)
-#        bash experiments/capacity/run_G28_phase.sh metrics   (re-derive outputs/capacity/G28/metrics.json)
+# Usage: bash experiments/capacity/run_G29_phase.sh           (resumable)
+#        bash experiments/capacity/run_G29_phase.sh metrics   (re-derive outputs/capacity/G29/metrics.json)
 set -u
 cd "$(dirname "$0")/../.."
 PY=python3
-OUT=${G28_OUT:-outputs/capacity/G28}
+OUT=${G29_OUT:-outputs/capacity/G29}
 G23_METRICS=$(realpath "${G23_METRICS:-outputs/capacity/G23/metrics.json}")
 G24_METRICS=$(realpath "${G24_METRICS:-outputs/capacity/G24/metrics.json}")
 . bench/sweep_lib.sh
@@ -169,4 +169,4 @@ for spec in $SCENARIOS; do
   done
 done
 report
-echo "G28 done"
+echo "G29 done"

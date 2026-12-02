@@ -1,4 +1,4 @@
-"""G28 bug check, no GPU: bench/capacity.py serve_elastic with a fake 40 ms update, the cells and floors of
+"""G29 bug check, no GPU: bench/capacity.py serve_elastic with a fake 40 ms update, the cells and floors of
 probes/elastic_check.py, 12 users joining every 0.5 s, 9 s, users leaving 4 s after joining; with and without
 --phase, with and without --join-jitter. Checks:
   - --phase changes no decision: admissions and every user's sequence of configurations equal the run without it

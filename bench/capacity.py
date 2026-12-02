@@ -528,8 +528,8 @@ def serve_elastic(args):
     rejects the newcomer (every admitted user at its floor configuration must fit 0.89 GPU s per s), and at each join
     and leave, unless --no-upgrade, spends the rest of the budget raising configurations; a user whose configuration
     changes keeps its last release and takes the new period from it.
-    --join-jitter J (G28): user r joins at go + r * --join-every + U(0, J), seeded by --join-seed.
-    --phase (G28): releases fall on the frame grid (go + m / 24 s); a newcomer, or a user whose configuration changes,
+    --join-jitter J (G29): user r joins at go + r * --join-every + U(0, J), seeded by --join-seed.
+    --phase (G29): releases fall on the frame grid (go + m / 24 s); a newcomer, or a user whose configuration changes,
     takes its next release in the coming period at the frame bench/allocator.py place() picks, where the other users'
     releases are fewest, and keeps that phase until its configuration changes again.
     Logs: admitted/rejected/left, config (gap, period, quality, load; with --phase the next release) at every change,
@@ -965,9 +965,9 @@ def main():
     parser.add_argument("--upgrade", action=argparse.BooleanOptionalAction, default=True,
                         help="with --elastic: spend the budget left above the floors on higher keyframe rates")
     parser.add_argument("--phase", action=argparse.BooleanOptionalAction, default=False,
-                        help="with --elastic: place each user's releases on the frame where the others' are fewest (G28)")
+                        help="with --elastic: place each user's releases on the frame where the others' are fewest (G29)")
     parser.add_argument("--join-jitter", type=float, default=0.0,
-                        help="with --elastic: add U(0, this) seconds to every join time (G28)")
+                        help="with --elastic: add U(0, this) seconds to every join time (G29)")
     parser.add_argument("--join-seed", type=int, default=0, help="with --join-jitter: the random seed")
     parser.add_argument("--servers", type=int, default=1,
                         help="with --batch: this many server processes, server i serving users rank % servers == i (G26)")

@@ -1848,6 +1848,69 @@ The bug checks passed; every run's ready lines matched its arm.
 
 ---
 
+## G29 - Choosing each user's phase where the others' releases are fewest brings the worst p95 from 0.87-1.06 s to 0.13-0.18 s with the same admissions and configurations, whether users join at whole seconds or at random times; without it, elastic upgrades miss the SLO in 3 of 4 runs
+
+**Question.**
+Issue #6.
+In G27 every release fell on one of two instants per second, so up to 20 updates queued at once (worst p95 0.88 s at the floors, 1.00 s with upgrades).
+Does choosing each user's phase (the frame of its first release) where the other users' releases are fewest bring the worst p95 back under 0.25 s, with the same admissions and configurations, whether users join at whole seconds or at random times?
+Registered in plan mode, approved 2026-12-02 (as G28; renumbered G29 before this entry because issue #3 had claimed G28 on 2026-12-01).
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (42c7dec), as approved in plan mode, with the predictions set from serve_elastic replayed on a virtual clock with a fixed 44 ms update (which gave G27's measured worst p95 within 0.01-0.14 s).
+- `bench/allocator.py place()` (42c7dec): for a newcomer, or a user whose configuration changes, the first release frame in its coming period whose frames (every gap-th over the 240-frame hyperperiod) hold the fewest other releases, then the fewest on those frames and their neighbours, then the earliest.
+- `bench/capacity.py --phase`: every release on the frame grid (go + m / 24 s), each user's phase chosen by `place()` at admission and at every configuration change, kept otherwise. `--join-jitter J --join-seed s`: user r joins at go + 2r + U(0, J).
+- Arms: `floor`, `floor-phase` (upgrades off), `elastic`, `elastic-phase` (upgrades on), G27's allocator in all four.
+- Scenarios, G27's saturated one (48 offered, a join every 2 s, 50 s stays, 144 s, floors 20.7 / 18.1 / 16.7 dB): `aligned` (joins at whole seconds, as G27) and `jitter` (U(0, 2 s) added to each join, seed 0, the same joins in both repeats).
+- Server: G27's (OptD with pinned frames, ViT-S, batch 1, 3 warm-ups, compile off); arms interleaved per scenario and repeat, 2 repeats. A run passes when every admitted user meets p95 <= 1 s with every release before its leave served and no OOM.
+- Bug checks, exit 3 on failure: `probes/phase_check.py` (no GPU: `--phase` changes no admission or configuration; releases on the grid; a newcomer's first release within one period of its join; spacing equal to the period between changes; fewer releases on the busiest frame than without `--phase`; joins equal the seeded draw) and `probes/elastic_check.py`; every timed run's ready lines carry its arm's upgrade and phase flags, the scenario's jitter and each user's floor. A GPU dry run (10 users) passed before registration.
+- Run 2026-12-02 12:34-13:26Z at 42c7dec (every `meta.json`, not dirty), default clocks; 16 runs, none redone, `foreign_procs` empty in all. Renumbering afterwards changed only names (the runner file, `outputs/capacity/G29`, comments), no code path.
+
+**Command.**
+```
+G23_METRICS=<G23 metrics.json> G24_METRICS=<G24 metrics.json> bash experiments/capacity/run_G29_phase.sh   # resumable
+bash experiments/capacity/run_G29_phase.sh metrics   # re-derives outputs/capacity/G29/metrics.json
+```
+
+**Result.**
+The bug checks passed; every run's ready lines matched its arm.
+
+| scenario | arm | pass | admitted / rejected | above floor (dB) | worst p95 (s), r1, r2 | most releases on one frame | first keyframe waits (s, mean) | updates |
+|---|---|---|---|---|---|---|---|---|
+| aligned | `floor` | 2/2 | 39 / 9 | 0.06 | 0.875, 0.870 | 20 | 0 | 2,200 |
+| aligned | `floor-phase` | 2/2 | 39 / 9 | 0.06 | **0.167, 0.160** | 2 | 0.50 | 2,199 |
+| aligned | `elastic` | **1/2** | 39 / 9 | 0.81 | 0.918, **1.012** | 19 | 0 | 2,935 |
+| aligned | `elastic-phase` | 2/2 | 39 / 9 | 0.81 | **0.141, 0.148** | 2 | 0.38 | 2,902 |
+| jitter | `floor` | 2/2 | 38 / 10 | 0.06 | 0.337, 0.346 | 4-5 | 0 | 2,200 |
+| jitter | `floor-phase` | 2/2 | 38 / 10 | 0.06 | **0.129, 0.131** | 2 | 0.36 | 2,200 |
+| jitter | `elastic` | **0/2** | 38 / 10 | 0.80 | **1.059, 1.062** | 4-5 | 0 | 2,915-2,917 |
+| jitter | `elastic-phase` | 2/2 | 38 / 10 | 0.80 | **0.178, 0.178** | 3 | 0.38-0.40 | 2,891 |
+
+- **Every phase run passes, at 0.13-0.18 s worst p95**, against 0.87-1.06 s without phase at the same admissions, configurations and quality.
+- **Random joins do not save the unphased server**: with joins spread over each 2 s, the floors arm improves (0.34 s) but elastic upgrades still fail in both repeats (1.06 s), since 4-5 releases still coincide and upgrades fill the budget.
+- **What phase costs**: a newcomer's first keyframe waits 0.36-0.50 s on average for its slot, and the elastic arms serve about 1% fewer updates (2,891-2,902 against 2,915-2,935), the releases skipped when a re-placed user's next release moves later.
+- Median service 42.3-44.1 ms (table 40.2 ms, as in G27); whole-GPU memory 3.6 GB in every run.
+
+**Null.**
+`floor` and `elastic`: the same server, allocator and joins with `--no-phase` (G27's behaviour), interleaved with the phase arms at every scenario and repeat.
+
+**Against the predictions registered in the runner header.**
+- P1 `--phase` changes no decision (aligned 39 / 9, jitter 38 / 10; the same configuration sequences): **holds**.
+- P2 every phase run meets the SLO, refuted if any fails: **holds** (8 of 8).
+- P3 worst p95 in every phase run 0.05-0.25 s, refuted above 0.40 s: **holds** (0.129-0.178).
+- P4 without phase (reported): aligned `floor` 0.85-0.92, `elastic` 0.90-1.05; jitter `floor` 0.25-0.45, `elastic` 0.70-1.05 s: **holds except jitter `elastic`**, 1.059-1.062 s, just above (the replay gave 0.985).
+- P5 quality above the floor equal within 0.02 dB (reported): **holds** (identical); first keyframe waits 0-2 s: **holds** (mean 0.36-0.50 s).
+
+**Cost.**
+52 min wall clock for the 16 runs (12:34-13:26Z), plus about 3 min of checks; the lab's own GPU, no charge.
+
+**What it overturns.**
+- G27's latency tail was not the price of elastic upgrades but of unmanaged phases: with each user's phase chosen at admission and at each change, the same upgrades (+0.81 dB) keep every user at 0.14-0.18 s.
+- A load bound alone does not bound latency even with random arrivals: the unphased elastic server fails at a planned load of 0.885 whether users join at whole seconds or not. The server should set each user's phase as well as its period.
+- Not tested here: the cost table still underestimates service under load by 5-10% (42-44 ms against 40.2); calibrating it online is the next step.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
@@ -1877,3 +1940,4 @@ The bug checks passed; every run's ready lines matched its arm.
 | Streaming every update in `q8` costs at most one user of capacity (G20 P5) | G20 | `off` 15, `q8` 13 (`fp16` and `fp32` 13 too): from N = 14 every streaming arm's service is 71 ms against 64-65, in every format, with 1.5-2.2 ms of it serialization. |
 | Every admitted user meets the 1 s SLO while elastic upgrades re-plan configurations at every join and leave (G27 P2) | G27 | Saturated `elastic` r1 failed at 1.000 s (r2 0.999 s): releases aligned on two slots per second, and measured service 9-10% above the table. |
 | Worst p95 with re-planning at every join and leave: 0.04-0.20 s at the floors, 0.04-0.40 s with upgrades (G27 P4) | G27 | 0.38-0.88 s and 0.48-1.00 s: up to 20 releases at one instant, since joins at whole seconds and harmonic periods align every user's phase. |
+| Without phase placement, worst p95 under elastic upgrades with joins spread at random over each 2 s is 0.70-1.05 s (G29 P4, reported) | G29 | 1.059-1.062 s; both runs failed the SLO (the replay gave 0.985 s). |
