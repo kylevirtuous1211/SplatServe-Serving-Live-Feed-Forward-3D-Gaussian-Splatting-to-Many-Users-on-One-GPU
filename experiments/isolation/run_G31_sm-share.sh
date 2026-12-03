@@ -31,7 +31,7 @@
 # (0.71x the rate); every arm's 2-user dry run passed, and its ready lines carried the arm's split and share.
 # Frozen while this runs: bench/capacity.py, bench/sweep_lib.sh, probes/scheduler_check.py and this file.
 #
-# Registered in plan mode (estimates):
+# Registered in plan mode (approved 2026-12-03; estimates):
 #   P1 r = 10: fifo's 10 normal users all miss the SLO and rr's all meet it (G21 on this server). Refuted if any
 #      rr normal user misses it.
 #   P2 r = 10: ts2 and mps2 do not isolate: at least half of the normal users miss the SLO in each. Refuted if all
