@@ -25,7 +25,7 @@
 # Frozen while this runs: bench/capacity.py, bench/sweep_lib.sh, probes/stride_check.py, probes/scheduler_check.py
 # and this file.
 #
-# Registered in plan mode (estimates):
+# Registered in plan mode (approved 2026-12-05; estimates):
 #   P1 shares, wfq: every user served within 5% of its weighted share, and the weight classes' served rates in
 #      the ratio 1 : 2 : 4 within 5%. Refuted if any user is more than 10% off its share.
 #   P2 shares, rr: every user within 5% of an equal share (the control is what G21 says it is).
