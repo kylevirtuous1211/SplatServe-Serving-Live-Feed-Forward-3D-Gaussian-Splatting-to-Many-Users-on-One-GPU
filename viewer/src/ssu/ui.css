@@ -1,4 +1,4 @@
-/* Shared look of the G28 pages (multi.html, user.html, monitor.html): monitoring style, dark only,
+/* Shared look of the G28 pages (user.html, monitor.html): monitoring style, dark only,
    softened for long viewing. Series colours validated with the dataviz palette checker (dark, adjacent). */
 :root {
   color-scheme: dark;

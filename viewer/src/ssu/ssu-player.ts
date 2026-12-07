@@ -6,7 +6,7 @@
 //   ssu_period=1000    ms between updates (the server sends one keyframe per user per second)
 //   ssu_offset=0       ms into each period at which this viewer swaps, on the wall clock, so several
 //                      viewers stagger like the server's users (user r of N at r/N of the period)
-//   ssu_label=1        0 hides the on-screen label (multi.html shows the numbers itself)
+//   ssu_label=1        0 hides the on-screen label (a page embedding the viewer shows the numbers itself)
 //
 // Files follow bench/stream_client.py --record: <dir>/<keyframe:04d>.ssu.
 // "cpu" covers parse + evaluate + queuing the two writeBuffer calls; "gpu done" runs until

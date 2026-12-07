@@ -1,4 +1,4 @@
-// A small single-series sparkline for the dashboard (multi.html): a 2 px line over a faint area,
+// A small single-series sparkline for user.html and monitor.html: a 2 px line over a faint area,
 // newest point at the right edge, hover crosshair with a tooltip (#tip in the page).
 export const HISTORY = 60;   // points kept per sparkline
 

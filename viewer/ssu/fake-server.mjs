@@ -4,7 +4,7 @@
 // StreamSplat update (G20's .ssu files), so the pages can be built and tested now and then
 // pointed at the real server by changing only its address.
 //
-//   node ssu/fake-server.mjs [--port 8765] [--rec public/ssu/rec-q8] [--capacity 4]
+//   node ssu/fake-server.mjs [--port 8765] [--rec ../outputs/streaming/G20/record/q8] [--capacity 4]
 //                            [--period 1] [--quality 17.7] [--service-ms 65] [--sim-users 0]
 //
 // Routes (WebSocket only, ws://localhost:8765):
@@ -27,7 +27,7 @@ import { acceptUpgrade } from './ws-mini.mjs';
 const argv = process.argv.slice(2);
 const opt = (name, def) => { const i = argv.indexOf(`--${name}`); return i >= 0 ? argv[i + 1] : def; };
 const PORT = parseInt(opt('port', '8765'));
-const REC = opt('rec', 'public/ssu/rec-q8');
+const REC = opt('rec', '../outputs/streaming/G20/record/q8');   // G20's recordings, run from viewer/
 const CAPACITY = parseInt(opt('capacity', '4'));
 const PERIOD = parseFloat(opt('period', '1'));
 const QUALITY = parseFloat(opt('quality', '17.7'));   // dB, G24: novel frames at one keyframe per second
@@ -40,6 +40,11 @@ const W = 512, H = 288;
 const now = () => Date.now() / 1000;
 
 // ---- recorded updates: rec/user<r>/<kf:04d>.ssu ----
+if (!fs.existsSync(REC)) {
+    console.error(`no recordings at ${REC}: run G20's step 2 (experiments/streaming/run_G20_stream-updates.sh), `
+        + 'or unpack its q8 recordings there as user<r>/<keyframe>.ssu, or pass --rec <folder>');
+    process.exit(2);
+}
 const recUsers = fs.readdirSync(REC).filter((d) => /^user\d+$/.test(d)).sort();
 const recFiles = recUsers.map((d) => fs.readdirSync(path.join(REC, d)).filter((f) => f.endsWith('.ssu')).sort());
 if (recUsers.length === 0) throw new Error(`no user*/ folders in ${REC}`);

@@ -36,6 +36,7 @@ Memory is not the limit: 14 users use 4,884 MiB, about 10% of the card.
 | `docker/` | The StreamSplat image and the TeX image. |
 | `docs/reports/progress_2026-11/` | The report's LaTeX source and figures. |
 | `reproduce.sh` | Fetch, build, check and rerun everything below. |
+| `viewer/` | The browser side (#3): WebSplatter plus the user page and the monitor of #20, and a fake server to develop them without a GPU. See [Browser viewer](#browser-viewer). |
 
 ## Where the report's numbers come from
 
@@ -64,9 +65,32 @@ You need Linux, an NVIDIA GPU, Docker with the NVIDIA Container Toolkit, git, cu
 - The numbers come from an RTX 6000 Ada. On another GPU, a gate registered for that GPU (G15, G16) may stop a runner; `LOG.md` gives each gate.
 - The AnySplat runs (G1 to G3, the first two rows of the sharing table) are not scripted; the tag's README says what they need.
 
+## Browser viewer
+
+`viewer/` draws StreamSplat's updates (SSU1, `docs/update-format.md` on the G20 branch) in the browser with WebGPU.
+It is [WebSplatter](https://github.com/websplatter/WebSplatter) at `16bb06e` (MIT) plus this project's code; `viewer/UPSTREAM.md` lists what was added.
+It needs Node.js 18 or later and Chrome or Edge with WebGPU; no GPU server.
+
+```bash
+cd viewer && npm ci
+npm run dev -- --port 5173 --strictPort                 # serves the pages at http://localhost:5173
+node ssu/fake-server.mjs --capacity 4 --sim-users 3     # ws://localhost:8765, the #20 protocol, replaying G20's recordings
+```
+
+| Page | What it is |
+|---|---|
+| `http://localhost:5173/user.html` | One user (#20 `/user`): camera or test pattern, upload a JPEG on each `capture`, draw the results, send `shown` |
+| `http://localhost:5173/monitor.html` | The monitor (#20 `/control?preview=1`): users, refusals, GPU memory, load, per-user end-to-end p50/p95, and up to four users' pictures |
+
+- The fake server answers every keyframe with one of G20's q8 recordings, read from `outputs/streaming/G20/record/q8/user<r>/<keyframe>.ssu` (G20's step 2 writes them; `--rec` points elsewhere). Its service time and GPU memory are made up at G16's scale.
+- `node ssu/check-fake-server.mjs` checks the protocol; `ssu/check-ssu.ts` checks the conversion (see its header).
+- The first multi-user replay page (`viewer/multi.html`, superseded by the monitor and the fake server) is at the tag `viewer-replay-page-2026-12-08`.
+
 ## Third-party code, models and data
 
 `./reproduce.sh setup` downloads these; none are in this repository.
+
+The browser renderer [WebSplatter](https://github.com/websplatter/WebSplatter) is the exception: it is in `viewer/` under its MIT license (`viewer/LICENSE`).
 
 | Item | License |
 |---|---|
