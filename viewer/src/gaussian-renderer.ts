@@ -188,6 +188,9 @@ export class GaussianRenderer implements GaussianRenderers {
     private pc: PlyLoader;
     private readonly presentationFormat: GPUTextureFormat;
 
+    // Background behind the Gaussians. G28: StreamSplat composites over grey 0.5, set by splat-app.
+    public clear_color: [number, number, number, number] = [0, 0, 0, 0];
+
     // --- Core Resources ---
     public camera_buffer: GPUBuffer;
     public render_settings_buffer: GPUBuffer;
@@ -873,7 +876,7 @@ export class GaussianRenderer implements GaussianRenderers {
                         view: texture_view,
                         loadOp: 'clear',
                         storeOp: 'store',
-                        clearValue: [0, 0, 0, 0]
+                        clearValue: this.clear_color
                     }
                 ],
                 timestampWrites: tq ? {

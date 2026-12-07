@@ -6,6 +6,7 @@ import { mat4, vec3 } from 'wgpu-matrix';
 import { loadFromFile, loadFromURL, PLYObject, PrecisionMode } from './ply-loader.ts';
 import { loadGltfFromFile, loadGltfFromURL } from './gltf-loader.ts';
 import { loadSsuFromURL } from './ssu/ssu-loader.ts';
+import { STREAMSPLAT_IMAGE } from './ssu/ssu.ts';
 import { startSsuPlayer } from './ssu/ssu-player.ts';
 import { isDebugInteractionEnabled, setupDebugInteractions } from './debug-interactions.ts';
 
@@ -533,11 +534,20 @@ export default async function init(
     canvas.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointerup', onPointerUp);
 
+    // G28: an SSU1 update is drawn at StreamSplat's own 512 x 288 and the browser scales the canvas
+    // to the window, so the picture matches what the server's model outputs (it has no finer detail)
+    // and each view costs the GPU a fraction of a full-window render. ssu_res=full draws at window size.
+    const ssuNative = !!model_url?.toLowerCase().endsWith('.ssu') && paramsa.get('ssu_res') !== 'full';
     const observer = new ResizeObserver(() => {
         if (evalMode) return; // Don't override canvas size in eval mode
-        const dpr = window.devicePixelRatio || 1;
-        canvas.width = Math.ceil(dpr * canvas.clientWidth);
-        canvas.height = Math.ceil(dpr * canvas.clientHeight);
+        if (ssuNative) {
+            canvas.width = STREAMSPLAT_IMAGE.width;
+            canvas.height = STREAMSPLAT_IMAGE.height;
+        } else {
+            const dpr = window.devicePixelRatio || 1;
+            canvas.width = Math.ceil(dpr * canvas.clientWidth);
+            canvas.height = Math.ceil(dpr * canvas.clientHeight);
+        }
 
         camera.on_update_canvas();
     });
@@ -646,6 +656,8 @@ export default async function init(
                 );
                 // Initial kernel size via helper
                 setKernelSize(params.kernel_size, device, gaussian_renderer.render_settings_buffer);
+                // G28: StreamSplat composites its Gaussians over grey 0.5; match it for SSU1 updates.
+                if (model_url?.toLowerCase().endsWith('.ssu')) gaussian_renderer.clear_color = [0.5, 0.5, 0.5, 1];
             }
             return gaussian_renderer;
         }
@@ -783,10 +795,23 @@ export default async function init(
         // let rendered_frames = 0;
         let lastPerfLogMs = 0;
 
+        // G28: StreamSplat renders at 288 px high and adds a 0.3 px^2 low-pass to every Gaussian.
+        // At a larger canvas the Gaussians and their gaps grow by the scale but the 0.3 does not, so
+        // the grid of Gaussians shows through. Scale the low-pass with the canvas, as if the picture
+        // were drawn at 288 px and enlarged. An explicit kernel_size in the URL turns this off.
+        const ssuKernel = !!model_url?.toLowerCase().endsWith('.ssu') && kernelSizeParam === null;
+        let ssuKernelHeight = -1;
+
         async function frame() {
             const now = performance.now();
             const dt = (now - last_time)/1000;
             last_time = now;
+
+            if (ssuKernel && canvas.height !== ssuKernelHeight && 'render_settings_buffer' in renderer) {
+                ssuKernelHeight = canvas.height;
+                params.kernel_size = 0.3 * (canvas.height / STREAMSPLAT_IMAGE.height) ** 2;
+                setKernelSize(params.kernel_size, device, (renderer as GaussianRenderers).render_settings_buffer);
+            }
 
             control.update(dt);
 
