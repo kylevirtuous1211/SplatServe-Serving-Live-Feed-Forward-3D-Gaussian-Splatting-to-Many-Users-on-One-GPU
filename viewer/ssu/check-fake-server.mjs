@@ -2,10 +2,16 @@
 // Checks ssu/fake-server.mjs against issue #20's protocol with scripted users and a dashboard.
 //   node ssu/check-fake-server.mjs        (starts its own server on port 18765; exits 1 on failure)
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { connect } from './ws-mini.mjs';
 
 const PORT = 18765;
-const server = spawn(process.execPath, ['ssu/fake-server.mjs', '--port', String(PORT), '--capacity', '2', '--period', '0.4'],
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'g28-fake-'));
+const LOGFILE = path.join(TMP, 'events.jsonl'), METRICS = path.join(TMP, 'metrics');
+const server = spawn(process.execPath, ['ssu/fake-server.mjs', '--port', String(PORT), '--capacity', '2', '--period', '0.4',
+    '--log', LOGFILE, '--metrics-dir', METRICS],
     { stdio: ['ignore', 'pipe', 'inherit'] });
 await new Promise((resolve) => server.stdout.once('data', resolve));
 
@@ -76,7 +82,19 @@ a.conn.close(1000);
 await sleep(300);
 check('a user closing shows as left', kinds('left').some((m) => m.rank === admitted.rank));
 
+// Measurement hooks: the log holds what the dashboard got; POST /metrics is saved per arm and run.
+const logged = fs.readFileSync(LOGFILE, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+check('--log holds every event the dashboard got, after the snapshot',
+    logged.length >= events.length - 1 && events.slice(1).every((e, i) => JSON.stringify(e) === JSON.stringify(logged[i])),
+    `${logged.length} logged, ${events.length - 1} received`);
+const post = await fetch(`http://localhost:${PORT}/metrics`, { method: 'POST', headers: { 'content-type': 'text/plain' },
+    body: JSON.stringify({ arm: 'T', run: 2, views: [] }) });
+const saved = path.join(METRICS, 'T-run2.json');
+check('POST /metrics is saved as <arm>-run<n>.json with CORS', post.ok && post.headers.get('access-control-allow-origin') === '*'
+    && fs.existsSync(saved) && JSON.parse(fs.readFileSync(saved, 'utf8')).run === 2, `HTTP ${post.status}`);
+
 control.close(); b.conn.close();
 server.kill();
+fs.rmSync(TMP, { recursive: true, force: true });
 console.log(failures ? `${failures} check(s) failed` : 'all checks passed');
 process.exit(failures ? 1 : 0);

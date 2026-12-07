@@ -6,6 +6,7 @@
 //
 //   node ssu/fake-server.mjs [--port 8765] [--rec ../outputs/streaming/G20/record/q8] [--capacity 4]
 //                            [--period 1] [--quality 17.7] [--service-ms 65] [--sim-users 0]
+//                            [--log events.jsonl] [--metrics-dir dir]
 //
 // Routes (WebSocket only, ws://localhost:8765):
 //   /user      one browser per user: admitted / capture / config, SSU1 results; it sends JPEG
@@ -18,6 +19,9 @@
 // between users) and the GPU memory (G16's scale: 4,534 MiB plus 25 MiB per user).
 // --sim-users N adds N users inside the server that upload and confirm on their own, so a
 // dashboard has something to show without browsers or cameras.
+//
+// Measurement hooks (G28, not part of #20): --log writes every /control event as one JSON line;
+// --metrics-dir accepts POST /metrics from the pages' measurement mode and saves <arm>-run<n>.json.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -33,6 +37,8 @@ const PERIOD = parseFloat(opt('period', '1'));
 const QUALITY = parseFloat(opt('quality', '17.7'));   // dB, G24: novel frames at one keyframe per second
 const SERVICE_MS = parseFloat(opt('service-ms', '65'));
 const SIM_USERS = parseInt(opt('sim-users', '0'));
+const LOG = opt('log', null);
+const METRICS_DIR = opt('metrics-dir', null);
 const MAX_JPEG = 1 << 20;
 const SEND_LIMIT = 4 << 20;   // bytes still queued for a user; above it a result is dropped ("send")
 const W = 512, H = 288;
@@ -71,7 +77,12 @@ let rejected = 0;
 
 const load = () => users.size * (SERVICE_MS / 1000) / PERIOD;   // planned share of GPU time
 const reservedBytes = () => (4534 + 25 * users.size) * 1024 * 1024;
-const toControls = (msg) => { const s = JSON.stringify({ t: now(), ...msg }); for (const c of controls) c.conn.send(s); };
+const logStream = LOG ? fs.createWriteStream(LOG, { flags: 'a' }) : null;
+const toControls = (msg) => {
+    const s = JSON.stringify({ t: now(), ...msg });
+    logStream?.write(s + '\n');
+    for (const c of controls) c.conn.send(s);
+};
 const state = (u) => ({ rank: u.rank, join: u.join, period: u.period, quality: u.quality });
 
 function freeRank() { let r = 0; while (users.has(r)) r++; return r; }
@@ -147,8 +158,33 @@ function shown(u, k) {
 }
 
 // ---- WebSocket routes ----
+const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type' };
+
 const server = http.createServer((req, res) => {
-    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, CORS); res.end(); return; }
+    if (req.method === 'POST' && req.url === '/metrics' && METRICS_DIR) {
+        const chunks = [];
+        let size = 0;
+        req.on('data', (c) => { size += c.length; if (size <= 64 << 20) chunks.push(c); });
+        req.on('end', () => {
+            try {
+                const m = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                const arm = String(m.arm).replace(/[^A-Za-z0-9_-]/g, ''), run = parseInt(m.run);
+                if (!arm || !(run > 0)) throw new Error('arm and run are required');
+                fs.mkdirSync(METRICS_DIR, { recursive: true });
+                const file = path.join(METRICS_DIR, `${arm}-run${run}.json`);
+                fs.writeFileSync(file, JSON.stringify({ received: now(), ...m }));
+                log(`metrics saved: ${file} (${(size / 1024).toFixed(0)} KiB)`);
+                res.writeHead(200, { ...CORS, 'content-type': 'application/json' });
+                res.end('{"ok":true}');
+            } catch (err) {
+                res.writeHead(400, { ...CORS, 'content-type': 'text/plain' });
+                res.end(String(err.message));
+            }
+        });
+        return;
+    }
+    res.writeHead(404, { ...CORS, 'content-type': 'text/plain; charset=utf-8' });
     res.end('fake SplatServe server: WebSocket routes /user and /control only\n');
 });
 

@@ -8,14 +8,22 @@
 //      send {"event":"shown","keyframe":k} so the server can measure end-to-end latency.
 //
 // URL parameters: server=ws://localhost:8765 (the fake server, ssu/fake-server.mjs, or the real one),
-// source=camera|pattern, connect=1 to connect on load.
+// source=camera|pattern, connect=1 to connect on load, measure=<s> for G28's measurement (measure.ts).
 import { sparkline, HISTORY } from './sparkline';
 import type { SsuStats } from './ssu-apply';
+import { measureConfig, environment, clearStats, snapshotStats, banner, report } from './measure';
 
 const params = new URLSearchParams(window.location.search);
 const SERVER = (params.get('server') ?? 'ws://localhost:8765').replace(/\/$/, '');
 const W = 512, H = 288, JPEG_QUALITY = 0.85;
 const $ = (id: string) => document.getElementById(id)!;
+
+// G28 measurement: warm up after the first drawn result, clear the statistics, measure, report.
+const MEASURE = measureConfig(params, SERVER);
+const card = MEASURE ? banner() : null;
+let phase: 'idle' | 'warmup' | 'measuring' | 'done' = 'idle';
+const measuredE2e: number[] = [];
+let windowStart = 0;
 
 $('server-chip').textContent = SERVER.replace(/^wss?:\/\//, '');
 
@@ -147,6 +155,7 @@ function connect() {
         setConn(CLOSE_TEXT[e.code] ?? `已關閉（${e.code}）`, e.code === 1000 ? '' : 'bad');
         ws = null;
         $('connect').textContent = '連線';
+        if (MEASURE && phase !== 'done') setTimeout(connect, 2000);   // the server may not be up yet
     };
 }
 
@@ -167,6 +176,7 @@ window.addEventListener('message', (e: MessageEvent) => {
         viewer.classList.add('ready');
         if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ event: 'shown', keyframe: m.keyframe }));
         $('s-shown').textContent = String(++shownCount);
+        if (MEASURE && phase === 'idle') startWarmup();
         $('m-kf').textContent = String(m.keyframe);
         $('s-apply').textContent = `${m.applyMs.toFixed(1)} ms`;
         const t = captureTime.get(m.keyframe);
@@ -176,6 +186,7 @@ window.addEventListener('message', (e: MessageEvent) => {
             e2eHistory.push(ms);
             if (e2eHistory.length > HISTORY) e2eHistory.shift();
             e2eSpark.update(e2eHistory);
+            if (phase === 'measuring') measuredE2e.push(ms);
             for (const k of captureTime.keys()) if (k <= m.keyframe) captureTime.delete(k);
         }
     } else if (m?.type === 'ssu-error') {
@@ -188,4 +199,42 @@ setInterval(() => {
     if (stats?.fps) $('m-fps').textContent = String(stats.fps);
 }, 500);
 
-setSource(source).then(() => { if (params.get('connect') === '1') connect(); });
+// ---- G28 measurement ----
+const viewerStats = () => (viewer.contentWindow as any)?.__ssu as SsuStats | undefined;
+
+function startWarmup() {
+    phase = 'warmup';
+    card!.countdown('暖機', MEASURE!.warmup);
+    setTimeout(startMeasuring, MEASURE!.warmup * 1000);
+}
+
+function startMeasuring() {
+    const stats = viewerStats();
+    if (stats) clearStats(stats);
+    measuredE2e.length = 0;
+    windowStart = Date.now() / 1000;
+    phase = 'measuring';
+    card!.countdown(`量測中（條件 ${MEASURE!.arm}，第 ${MEASURE!.run} 次）`, MEASURE!.seconds);
+    setTimeout(finish, MEASURE!.seconds * 1000);
+}
+
+async function finish() {
+    phase = 'done';
+    const end = Date.now() / 1000;
+    const stats = viewerStats();
+    ws?.close(1000);
+    card!.say('送出數字中…');
+    try {
+        await report(MEASURE!, {
+            page: 'user', arm: MEASURE!.arm, run: MEASURE!.run, start: windowStart, end, rank,
+            source, sent, shown: shownCount, env: await environment(),
+            views: stats ? [snapshotStats(stats)] : [], captureToShownMs: measuredE2e,
+        });
+        card!.say('完成 ✓ 數字已送出，可以關掉這個分頁', 'var(--good)');
+    } catch (err) {
+        card!.say(`送出失敗：${(err as Error).message}`, 'var(--critical)');
+    }
+    viewer.src = 'about:blank';   // stop drawing, so a finished page does not load the GPU during the next run
+}
+
+setSource(source).then(() => { if (params.get('connect') === '1' || MEASURE) connect(); });

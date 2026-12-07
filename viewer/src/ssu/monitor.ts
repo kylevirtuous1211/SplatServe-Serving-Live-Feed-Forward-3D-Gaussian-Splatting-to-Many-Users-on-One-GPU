@@ -3,9 +3,11 @@
 // proposal in #20).
 //
 // URL parameters: server=ws://localhost:8765, preview=1 (0 turns the pictures off),
-// previews=4 (how many users get a picture; every user still gets a row in the tables).
+// previews=4 (how many users get a picture; every user still gets a row in the tables),
+// measure=<s> with expect=<n> for G28's measurement: starts once n pictures are drawn (measure.ts).
 import { sparkline, HISTORY, type Spark } from './sparkline';
 import type { SsuStats } from './ssu-apply';
+import { measureConfig, environment, clearStats, snapshotStats, banner, report } from './measure';
 
 const params = new URLSearchParams(window.location.search);
 const SERVER = (params.get('server') ?? 'ws://localhost:8765').replace(/\/$/, '');
@@ -14,6 +16,14 @@ const MAX_PREVIEWS = parseInt(params.get('previews') ?? '4');
 const SLO = 1;               // s, p95 end-to-end
 const LOAD_WINDOW = 10;      // s, for the measured load
 const $ = (id: string) => document.getElementById(id)!;
+
+// G28 measurement: once `expect` previews are drawn, warm up, clear every viewer's statistics,
+// measure, then report each viewer's numbers.
+const MEASURE = measureConfig(params, SERVER);
+const EXPECT = parseInt(params.get('expect') ?? String(MAX_PREVIEWS));
+const card = MEASURE ? banner() : null;
+let phase: 'idle' | 'warmup' | 'measuring' | 'done' = 'idle';
+let windowStart = 0;
 const colour = (r: number) => (r < 4 ? `var(--series-${r + 1})` : 'var(--ink-2)');   // four validated colours, never cycled
 
 $('server-chip').textContent = SERVER.replace(/^wss?:\/\//, '');
@@ -190,6 +200,48 @@ function render() {
 }
 setInterval(render, 500);
 
+// ---- G28 measurement ----
+const previewed = () => [...users.values()].filter((u) => u.frame?.classList.contains('ready'));
+const statsOf = (u: User) => (u.frame?.contentWindow as any)?.__ssu as SsuStats | undefined;
+
+if (MEASURE) {
+    card!.say(`等待 ${EXPECT} 個畫面…`);
+    const wait = setInterval(() => {
+        if (phase !== 'idle' || previewed().length < EXPECT) return;
+        clearInterval(wait);
+        phase = 'warmup';
+        card!.countdown('暖機', MEASURE.warmup);
+        setTimeout(startMeasuring, MEASURE.warmup * 1000);
+    }, 250);
+}
+
+function startMeasuring() {
+    for (const u of previewed()) { const st = statsOf(u); if (st) clearStats(st); }
+    windowStart = Date.now() / 1000;
+    phase = 'measuring';
+    card!.countdown(`量測中（條件 ${MEASURE!.arm}，第 ${MEASURE!.run} 次）`, MEASURE!.seconds);
+    setTimeout(finish, MEASURE!.seconds * 1000);
+}
+
+async function finish() {
+    phase = 'done';
+    const end = Date.now() / 1000;
+    const views = previewed().map((u) => ({ rank: u.rank, ...snapshotStats(statsOf(u)!) }));
+    card!.say('送出數字中…');
+    try {
+        await report(MEASURE!, {
+            page: 'monitor', arm: MEASURE!.arm, run: MEASURE!.run, start: windowStart, end,
+            users: users.size, rejected, env: await environment(), views,
+        });
+        card!.say('完成 ✓ 數字已送出，可以關掉這個分頁', 'var(--good)');
+    } catch (err) {
+        card!.say(`送出失敗：${(err as Error).message}`, 'var(--critical)');
+    }
+    // Stop drawing and listening, so a finished page does not load the GPU during the next run.
+    control?.close();
+    for (const u of users.values()) if (u.frame) u.frame.src = 'about:blank';
+}
+
 // ------------------------------------------------------------------------------------------------
 // Connection, reconnecting every 2 s while the server is away
 // ------------------------------------------------------------------------------------------------
@@ -198,8 +250,11 @@ function setLive(text: string, cls: '' | 'live' | 'wait' | 'bad') {
     $('live').className = `chip ${cls}`;
 }
 
+let control: WebSocket | null = null;
 function connect() {
+    if (phase === 'done') return;
     const ws = new WebSocket(`${SERVER}/control${PREVIEW ? '?preview=1' : ''}`);
+    control = ws;
     ws.binaryType = 'arraybuffer';
     setLive('連線中', 'wait');
     ws.onopen = () => setLive('LIVE', 'live');

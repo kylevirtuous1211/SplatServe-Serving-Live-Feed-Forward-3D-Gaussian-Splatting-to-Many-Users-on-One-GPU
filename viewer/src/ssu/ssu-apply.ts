@@ -13,20 +13,27 @@ export interface SsuStats {
     cpuMs: number[];
     gpuDoneMs: number[];
     fps: number;           // animation frames in the last full second (the renderer draws one per frame)
+    frameMs: number[];     // time between consecutive animation frames, ms (G28: frame time p50 / p99)
 }
 
 export interface Applied { user: number; keyframe: number; cpuMs: number; gpuDoneMs: number; }
 
-const KEEP = 600;   // samples kept per series
+const KEEP = 20000;   // samples kept per series: 70 s at up to 240 Hz, for G28's measurement windows
 
 export function createApplier(device: GPUDevice, pc: PLYObject, opts: { t: number } & EvaluateOptions) {
-    const stats: SsuStats = { user: -1, keyframe: -1, applied: 0, cpuMs: [], gpuDoneMs: [], fps: 0 };
+    const stats: SsuStats = { user: -1, keyframe: -1, applied: 0, cpuMs: [], gpuDoneMs: [], fps: 0, frameMs: [] };
     (window as any).__ssu = stats;
 
-    // Count animation frames per second; the renderer submits one frame per requestAnimationFrame.
-    let frames = 0, since = performance.now();
+    // Count animation frames per second and keep each frame's interval; the renderer submits one
+    // frame per requestAnimationFrame, so these are the renderer's frames.
+    let frames = 0, since = performance.now(), last = -1;
     const countFrame = (now: number) => {
         frames++;
+        if (last >= 0) {
+            stats.frameMs.push(now - last);
+            if (stats.frameMs.length > KEEP) stats.frameMs.shift();
+        }
+        last = now;
         if (now - since >= 1000) {
             stats.fps = Math.round((frames * 1000) / (now - since));
             frames = 0;

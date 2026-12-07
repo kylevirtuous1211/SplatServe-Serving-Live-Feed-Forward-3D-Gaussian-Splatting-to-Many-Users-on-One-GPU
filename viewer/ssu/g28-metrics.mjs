@@ -1,0 +1,98 @@
+#!/usr/bin/env node
+// G28's numbers from the raw outputs of experiments/viewer/run_G28_viewer-browser.sh:
+//   node viewer/ssu/g28-metrics.mjs outputs/viewer/G28
+// Reads meta.json, metrics/<arm>-run<n>.json (what the pages measured) and <arm>/events.jsonl (what the
+// fake server reported on /control), writes metrics.json and prints the tables LOG.md quotes.
+import fs from 'node:fs';
+import path from 'node:path';
+
+const OUT = process.argv[2] ?? 'outputs/viewer/G28';
+const read = (f) => JSON.parse(fs.readFileSync(path.join(OUT, f), 'utf8'));
+const meta = read('meta.json');
+
+const pct = (xs, p) => {
+    if (!xs.length) return NaN;
+    const s = [...xs].sort((a, b) => a - b);
+    return s[Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1))];   // nearest rank
+};
+const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
+const r1 = (v) => Math.round(v * 10) / 10;
+
+// Refresh intervals of the displays (ms); P2 and P3 compare against them.
+const intervals = (meta.refreshHz ?? []).filter((hz) => hz > 0).map((hz) => 1000 / hz);
+const nearest = (ms) => intervals.reduce((best, iv) => (Math.abs(iv - ms) < Math.abs(best - ms) ? iv : best), intervals[0] ?? NaN);
+
+function viewSummary(v) {
+    return {
+        applies: v.applyGpuDoneMs.length,
+        applyGpuP50: r1(pct(v.applyGpuDoneMs, 50)), applyGpuP95: r1(pct(v.applyGpuDoneMs, 95)),
+        applyCpuP50: r1(pct(v.applyCpuMs, 50)),
+        frames: v.frameMs.length,
+        frameP50: r1(pct(v.frameMs, 50)), frameP99: r1(pct(v.frameMs, 99)),
+        fps: r1(1000 / mean(v.frameMs)),
+    };
+}
+
+function events(arm, start, end) {
+    const file = path.join(OUT, arm, 'events.jsonl');
+    if (!fs.existsSync(file)) return [];
+    return fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
+        .filter((e) => e.t >= start && e.t <= end);
+}
+
+const runs = fs.readdirSync(path.join(OUT, 'metrics')).filter((f) => /^[AB]-run\d+\.json$/.test(f)).sort();
+const result = { meta, refreshIntervalsMs: intervals.map(r1), runs: {}, predictions: {} };
+
+for (const f of runs) {
+    const m = read(path.join('metrics', f));
+    const key = f.replace('.json', '');
+    const r = { arm: m.arm, run: m.run, seconds: r1(m.end - m.start), adapter: m.env?.adapter, userAgent: m.env?.userAgent,
+        views: m.views.map((v) => ({ rank: v.rank ?? m.rank ?? v.user, ...viewSummary(v) })) };
+    if (m.arm === 'A') {
+        // End to end from the server's own events: release -> first drawn (shown.e2e); server part from update.latency.
+        const ev = events('A', m.start, m.end + 2);
+        const lat = new Map(ev.filter((e) => e.event === 'update').map((e) => [e.keyframe, e.latency * 1000]));
+        const shown = ev.filter((e) => e.event === 'shown' && e.t <= m.end);
+        const e2e = shown.map((e) => e.e2e * 1000);
+        const browser = shown.filter((e) => lat.has(e.keyframe)).map((e) => e.e2e * 1000 - lat.get(e.keyframe));
+        Object.assign(r, {
+            results: shown.length,
+            e2eP50: r1(pct(e2e, 50)), e2eP95: r1(pct(e2e, 95)),
+            serverP50: r1(pct([...lat.values()], 50)),
+            browserP50: r1(pct(browser, 50)), browserP95: r1(pct(browser, 95)),
+            captureToShownP50: r1(pct(m.captureToShownMs ?? [], 50)),
+        });
+    }
+    result.runs[key] = r;
+}
+
+// The registered predictions (runner header): every run must satisfy each to hold.
+const all = Object.values(result.runs);
+const A = all.filter((r) => r.arm === 'A'), B = all.filter((r) => r.arm === 'B');
+const views = (rs) => rs.flatMap((r) => r.views);
+const holds = (xs, ok) => xs.length > 0 && xs.every(ok);
+result.predictions = {
+    P1: holds(views(all), (v) => v.applyGpuP50 <= 20),
+    P2: holds(views(A), (v) => Math.abs(v.frameP50 - nearest(v.frameP50)) <= 0.1 * nearest(v.frameP50) && v.frameP99 <= 2 * nearest(v.frameP50)),
+    P3: holds(views(B), (v) => v.frameP99 <= 2 * nearest(v.frameP50)),
+    P4: holds(A, (r) => r.e2eP95 <= 250),
+    P5: holds(A, (r) => r.browserP50 <= 80),
+};
+fs.writeFileSync(path.join(OUT, 'metrics.json'), JSON.stringify(result, null, 2));
+
+// ---- tables ----
+console.log(`G28 · ${meta.date} · ${meta.gpu} · displays ${(meta.refreshHz ?? []).join(', ')} Hz · commit ${meta.commit}${meta.dirty ? ' (dirty)' : ''}`);
+const ua = all[0]?.userAgent?.match(/Chrome\/[\d.]+/)?.[0];
+if (ua) console.log(`browser ${ua}, adapter ${JSON.stringify(all[0].adapter)}`);
+console.log('\nrun       view  applies  apply GPU p50/p95  CPU p50  frames  frame p50/p99    fps');
+for (const [key, r] of Object.entries(result.runs)) {
+    for (const v of r.views) {
+        console.log(`${key.padEnd(9)} ${String(v.rank).padStart(4)}  ${String(v.applies).padStart(7)}  ${String(v.applyGpuP50).padStart(8)} / ${String(v.applyGpuP95).padEnd(6)}  ${String(v.applyCpuP50).padStart(7)}`
+            + `  ${String(v.frames).padStart(6)}  ${String(v.frameP50).padStart(6)} / ${String(v.frameP99).padEnd(6)}  ${String(v.fps).padStart(5)}`);
+    }
+}
+console.log('\narm A    results  e2e p50/p95 (ms)  server p50  browser p50/p95  capture->shown p50 (page clock)');
+for (const r of A) {
+    console.log(`run ${r.run}    ${String(r.results).padStart(7)}  ${String(r.e2eP50).padStart(7)} / ${String(r.e2eP95).padEnd(7)}  ${String(r.serverP50).padStart(10)}  ${String(r.browserP50).padStart(7)} / ${String(r.browserP95).padEnd(7)}  ${r.captureToShownP50}`);
+}
+console.log('\npredictions:', Object.entries(result.predictions).map(([k, v]) => `${k} ${v ? 'holds' : 'REFUTED'}`).join(', '));

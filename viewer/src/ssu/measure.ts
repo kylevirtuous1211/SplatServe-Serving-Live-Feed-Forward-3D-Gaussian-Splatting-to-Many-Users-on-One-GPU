@@ -1,0 +1,74 @@
+// Measurement mode for user.html and monitor.html (G28, experiments/viewer/run_G28_viewer-browser.sh).
+//
+// URL parameters: measure=<seconds> turns it on; warmup=5 (s, not counted); arm=A|B and run=<n>
+// label the result. After the warm-up the page clears the viewers' statistics, measures for the
+// given time, then POSTs everything to the server's /metrics (the fake server stores it; this is a
+// measurement hook, not part of #20's protocol) and shows that it is done.
+import type { SsuStats } from './ssu-apply';
+
+export interface MeasureConfig { seconds: number; warmup: number; arm: string; run: number; metricsUrl: string; }
+
+export function measureConfig(params: URLSearchParams, server: string): MeasureConfig | null {
+    const seconds = parseFloat(params.get('measure') ?? '0');
+    if (!(seconds > 0)) return null;
+    return {
+        seconds,
+        warmup: parseFloat(params.get('warmup') ?? '5'),
+        arm: params.get('arm') ?? 'X',
+        run: parseInt(params.get('run') ?? '1'),
+        metricsUrl: `${server.replace(/^ws/, 'http')}/metrics`,
+    };
+}
+
+// What every report carries about the browser and the machine it ran on.
+export async function environment() {
+    let adapter: Record<string, unknown> = {};
+    try {
+        const a = await navigator.gpu?.requestAdapter();
+        if (a) adapter = { vendor: a.info.vendor, architecture: a.info.architecture, device: a.info.device, description: a.info.description };
+    } catch { /* no WebGPU adapter info */ }
+    return {
+        userAgent: navigator.userAgent,
+        adapter,
+        screen: { width: screen.width, height: screen.height, devicePixelRatio: window.devicePixelRatio },
+        window: { width: window.innerWidth, height: window.innerHeight },
+        hardwareConcurrency: navigator.hardwareConcurrency,
+    };
+}
+
+export function clearStats(stats: SsuStats) {
+    stats.cpuMs.length = 0;
+    stats.gpuDoneMs.length = 0;
+    stats.frameMs.length = 0;
+}
+
+export function snapshotStats(stats: SsuStats) {
+    return { user: stats.user, applied: stats.applied, applyCpuMs: [...stats.cpuMs], applyGpuDoneMs: [...stats.gpuDoneMs], frameMs: [...stats.frameMs] };
+}
+
+// A small card in the corner that says what the measurement is doing.
+export function banner() {
+    const el = document.createElement('div');
+    el.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:20;padding:10px 14px;border-radius:8px;'
+        + 'background:#2d333b;border:1px solid var(--line);color:var(--ink-1);font:13px var(--sans);'
+        + 'box-shadow:0 4px 12px rgba(0,0,0,.3);font-variant-numeric:tabular-nums';
+    document.body.appendChild(el);
+    let timer = 0;
+    return {
+        say(text: string, colour = 'var(--ink-1)') { clearInterval(timer); el.style.color = colour; el.textContent = text; },
+        countdown(label: string, seconds: number) {
+            clearInterval(timer);
+            el.style.color = 'var(--ink-1)';
+            const end = performance.now() + seconds * 1000;
+            const tick = () => { el.textContent = `${label}：剩 ${Math.max(0, Math.ceil((end - performance.now()) / 1000))} 秒`; };
+            tick();
+            timer = window.setInterval(tick, 250);
+        },
+    };
+}
+
+export async function report(cfg: MeasureConfig, payload: object): Promise<void> {
+    // text/plain keeps this a simple cross-origin request (no preflight); the server answers with CORS headers.
+    const r = await fetch(cfg.metricsUrl, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: JSON.stringify(payload) });
+    if (!r.ok) throw new Error(`${cfg.metricsUrl}: ${r.status}`);
+}
