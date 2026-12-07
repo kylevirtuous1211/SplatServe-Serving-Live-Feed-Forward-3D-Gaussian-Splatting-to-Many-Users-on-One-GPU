@@ -43,6 +43,7 @@ DEV_PORT=${G28_DEV_PORT:-5180}
 WS_PORT=${G28_WS_PORT:-8780}
 SECONDS_PER_RUN=60
 REPEATS=2
+WAIT=${G28_WAIT:-7200}   # s to wait for each run's report: a person opens the pages
 
 metrics() { node viewer/ssu/g28-metrics.mjs "$OUT"; }
 if [ "${1:-}" = metrics ]; then metrics; exit $?; fi
@@ -95,7 +96,7 @@ run_arm() {  # run_arm <arm> <page query> <fake-server args...>: start the arm's
     local waited=0
     until [ -s "$OUT/metrics/$arm-run$run.json" ]; do
       sleep 2; waited=$((waited + 2))
-      [ $waited -ge 1800 ] && { echo "arm $arm run $run: no report after 30 minutes"; exit 1; }
+      [ $waited -ge "$WAIT" ] && { echo "arm $arm run $run: no report after $WAIT s"; exit 1; }
     done
     echo "  arm $arm run $run: received"
   done
