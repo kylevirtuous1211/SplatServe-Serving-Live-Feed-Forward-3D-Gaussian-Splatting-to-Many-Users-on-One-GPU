@@ -7,6 +7,7 @@
 //   ssu_period=1000    ms between updates (the server sends one keyframe per user per second)
 //   ssu_offset=0       ms into each period at which this viewer swaps, on the wall clock, so several
 //                      viewers stagger like the server's users (user r of N at r/N of the period)
+//   ssu_label=1        0 hides the on-screen label (multi.html shows the numbers itself)
 //
 // Files follow bench/stream_client.py --record: <dir>/<keyframe:04d>.ssu.
 // Each applied update's timings go to window.__ssu (see SsuStats) for later measurement (Phase 6).
@@ -24,6 +25,7 @@ export interface SsuStats {
     // per applied update, ms: parse + evaluate on the CPU, then until the GPU finished the copy
     cpuMs: number[];
     gpuDoneMs: number[];
+    fps: number;           // animation frames in the last full second (the renderer draws one per frame)
 }
 
 function percentile(xs: number[], p: number): number {
@@ -67,9 +69,23 @@ export async function startSsuPlayer(firstUrl: string, device: GPUDevice, pc: PL
     log(`▶️ replay: ${buffers.length} updates from ${dir}, ${mb.toFixed(1)} MB, loaded in ${(performance.now() - t0).toFixed(0)} ms`);
     if (buffers.length === 0) return;
 
-    const stats: SsuStats = { user: -1, keyframe: -1, applied: 0, cpuMs: [], gpuDoneMs: [] };
+    const stats: SsuStats = { user: -1, keyframe: -1, applied: 0, cpuMs: [], gpuDoneMs: [], fps: 0 };
     (window as any).__ssu = stats;
     const label = overlay();
+    if (params.get('ssu_label') === '0') label.style.display = 'none';
+
+    // Count animation frames per second; the renderer submits one frame per requestAnimationFrame.
+    let frames = 0, since = performance.now();
+    const countFrame = (now: number) => {
+        frames++;
+        if (now - since >= 1000) {
+            stats.fps = Math.round((frames * 1000) / (now - since));
+            frames = 0;
+            since = now;
+        }
+        requestAnimationFrame(countFrame);
+    };
+    requestAnimationFrame(countFrame);
     let scratch: Evaluated | undefined;
     let index = 0;
 

@@ -3,57 +3,175 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Multi-user viewer</title>
+  <title>GPU Sharing Monitor</title>
   <style>
+    /* Monitoring style, dark only, softened for long viewing: blue-grey surfaces instead of black,
+       off-white ink, muted series colours (validated: dataviz validate_palette, dark, adjacent pairs). */
     :root {
-      --bg: #111418; --panel: #1b1f24; --line: #2c3238; --text: #e6e9ec; --muted: #8b949e;
-      --ok: #3fb950; --warn: #d29922; --bad: #f85149; --bar: #388bfd;
+      color-scheme: dark;
+      --page: #181b20;
+      --panel: #21262d;
+      --panel-head: #1d2127;
+      --line: #30363d;
+      --grid: #2a3038;
+      --ink-1: #cdd3da;
+      --ink-2: #8b949e;
+      --ink-3: #6e7681;
+      --series-1: #5a8fd6;   /* user 0, blue */
+      --series-2: #cf7845;   /* user 1, orange */
+      --series-3: #2fa489;   /* user 2, teal */
+      --series-4: #9b86e0;   /* user 3, violet */
+      --neutral-line: #8b949e;
+      --good: #57ab5a;
+      --warning: #c69026;
+      --critical: #e5534b;
+      --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
     }
     * { box-sizing: border-box; }
-    body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, sans-serif; }
-    #app { display: grid; grid-template-columns: 1fr 320px; gap: 12px; padding: 12px; height: 100vh; }
-    #grid { display: grid; grid-template-columns: 1fr 1fr; grid-auto-rows: 1fr; gap: 8px; min-height: 0; }
-    .cell { position: relative; background: #000; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
-    .cell iframe { width: 100%; height: 100%; border: 0; display: block; }
-    .cell .tag { position: absolute; top: 6px; left: 8px; padding: 2px 8px; border-radius: 4px;
-                 background: rgba(0,0,0,0.65); font: 12px ui-monospace, monospace; pointer-events: none; }
-    #dash { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px; overflow-y: auto; }
-    h1 { font-size: 15px; margin: 0 0 4px; }
-    h2 { font-size: 13px; margin: 16px 0 6px; color: var(--muted); font-weight: 600; }
-    .note { font-size: 12px; color: var(--warn); }
-    .big { font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; }
-    .unit { font-size: 13px; color: var(--muted); margin-left: 4px; }
-    .row { display: grid; grid-template-columns: 52px 1fr 64px; align-items: center; gap: 8px; margin: 4px 0;
-           font-variant-numeric: tabular-nums; }
-    .track { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; }
-    .fill { height: 100%; background: var(--bar); }
-    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-    th, td { text-align: right; padding: 3px 4px; border-bottom: 1px solid var(--line); }
-    th:first-child, td:first-child { text-align: left; }
-    th { color: var(--muted); font-weight: 500; font-size: 12px; }
-    @media (max-width: 900px) { #app { grid-template-columns: 1fr; height: auto; } #grid { height: 70vh; } }
+    html, body { margin: 0; background: var(--page); color: var(--ink-1); font: 14px/1.45 var(--sans); }
+
+    header {
+      display: flex; align-items: center; gap: 16px; height: 56px; padding: 0 20px;
+      border-bottom: 1px solid var(--line); background: var(--panel-head);
+    }
+    header h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0.2px; }
+    header .sub { color: var(--ink-2); font-size: 13px; }
+    header .spacer { flex: 1; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px;
+      border: 1px solid var(--line); border-radius: 13px; color: var(--ink-2); font-size: 12px;
+    }
+    .chip .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-3); }
+    .chip.live { color: var(--ink-1); }
+    .chip.live .dot { background: var(--good); box-shadow: 0 0 0 3px rgba(87, 171, 90, 0.18); }
+    #clock { font-variant-numeric: tabular-nums; }
+
+    main { display: grid; grid-template-columns: minmax(0, 1fr) 372px; gap: 16px; padding: 16px 20px 20px; }
+    #grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-content: start; }
+    .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+    .panel-head {
+      display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 12px;
+      background: var(--panel-head); border-bottom: 1px solid var(--line);
+    }
+    .swatch { width: 4px; height: 16px; border-radius: 2px; flex: none; }
+    .panel-head .name { font-weight: 600; }
+    .panel-head .metrics { margin-left: auto; display: flex; gap: 14px; color: var(--ink-2); font-size: 12px;
+                           font-variant-numeric: tabular-nums; }
+    .panel-head .metrics b { color: var(--ink-1); font-weight: 500; }
+    .view { position: relative; aspect-ratio: 16 / 9; background: #0f1216; }
+    .view::before {
+      content: "載入中…"; position: absolute; inset: 0; display: grid; place-items: center;
+      color: var(--ink-3); font-size: 13px;
+    }
+    /* Hidden until the viewer has drawn its first update, so its white page never flashes. */
+    .view iframe { position: relative; width: 100%; height: 100%; border: 0; display: block;
+                   opacity: 0; transition: opacity 0.4s ease; }
+    .view iframe.ready { opacity: 1; }
+
+    aside { display: flex; flex-direction: column; gap: 12px; }
+    .card-body { padding: 14px; }
+    .card-title { font-size: 12px; font-weight: 600; letter-spacing: 0.6px; text-transform: uppercase; color: var(--ink-2); }
+    .badge {
+      margin-left: auto; display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px;
+      border-radius: 11px; font-size: 12px; border: 1px solid currentColor;
+    }
+    .badge.sim { color: var(--warning); }
+    .badge.real { color: var(--good); }
+    .tiles { display: grid; grid-template-columns: 1fr 1.4fr; gap: 12px; }
+    .tile { border: 1px solid var(--grid); border-radius: 6px; padding: 10px 12px; }
+    .tile .label { color: var(--ink-2); font-size: 12px; }
+    .tile .value { font-size: 26px; font-weight: 600; line-height: 1.2; }
+    .tile .unit { font-size: 13px; color: var(--ink-2); margin-left: 4px; font-weight: 400; }
+    .section-head { display: flex; align-items: baseline; justify-content: space-between; margin: 16px 0 6px; }
+    .section-head .t { font-size: 13px; font-weight: 600; }
+    .section-head .c { font-size: 12px; color: var(--ink-3); }
+
+    .rows { display: flex; flex-direction: column; }
+    .row {
+      display: grid; align-items: center; gap: 10px; height: 34px; border-top: 1px solid var(--grid);
+      font-variant-numeric: tabular-nums; font-size: 13px;
+    }
+    .row:first-child { border-top: 0; }
+    .row.p95 { grid-template-columns: 62px 1fr 56px 52px; }
+    .row.browser { grid-template-columns: 62px 1fr 48px 44px 40px; }
+    .row.head { height: 24px; color: var(--ink-3); font-size: 11px; border-top: 0; }
+    .row .who { display: flex; align-items: center; gap: 8px; }
+    .row .num { text-align: right; }
+    .row .muted { color: var(--ink-2); }
+    .status { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+    .status.ok { color: var(--good); }
+    .status.bad { color: var(--critical); }
+
+    [data-k="spark"], #mem-spark { display: block; min-width: 0; }
+    #mem-spark { margin-top: 6px; }
+    svg.spark { width: 100%; height: 26px; display: block; overflow: visible; cursor: crosshair; }
+    #tip {
+      position: fixed; pointer-events: none; z-index: 10; display: none; padding: 5px 8px; border-radius: 6px;
+      background: #2d333b; border: 1px solid var(--line); color: var(--ink-1); font-size: 12px;
+      font-variant-numeric: tabular-nums; white-space: nowrap; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+    }
+    #tip .k { color: var(--ink-2); margin-right: 6px; }
+    .foot { color: var(--ink-3); font-size: 12px; margin-top: 10px; }
+
+    @media (max-width: 1150px) {
+      main { grid-template-columns: 1fr; }
+      aside { display: grid; grid-template-columns: 1fr 1fr; }
+    }
+    @media (max-width: 760px) {
+      #grid, aside { grid-template-columns: 1fr; }
+      header .sub { display: none; }
+    }
   </style>
 </head>
 <body>
-  <div id="app">
-    <div id="grid"></div>
-    <aside id="dash">
-      <h1>Server</h1>
-      <div class="note" id="fake-note">模擬數據：server 還沒提供狀態，數字是照 Kyle 報告的量級產生的</div>
-      <h2>服務中的使用者</h2>
-      <div><span class="big" id="users">–</span><span class="unit">人</span></div>
-      <h2>GPU 記憶體</h2>
-      <div><span class="big" id="mem">–</span><span class="unit">MiB</span></div>
-      <h2>每位使用者的 p95 延遲（SLO 1 s）</h2>
-      <div id="p95"></div>
-      <h1 style="margin-top:20px">瀏覽器（實測）</h1>
-      <h2>每個畫面套用一包的時間</h2>
-      <table>
-        <thead><tr><th>使用者</th><th>keyframe</th><th>最近 ms</th><th>p50 ms</th></tr></thead>
-        <tbody id="viewers"></tbody>
-      </table>
+  <header>
+    <h1>GPU Sharing Monitor</h1>
+    <span class="sub">StreamSplat 多使用者串流 · 一張 GPU</span>
+    <span class="spacer"></span>
+    <span class="chip" id="live"><span class="dot"></span><span id="live-text">載入中</span></span>
+    <span class="chip"><span id="user-count">–</span>&nbsp;位使用者</span>
+    <span class="chip" id="clock">--:--:--</span>
+  </header>
+  <main>
+    <section id="grid" aria-label="每位使用者的畫面"></section>
+    <aside>
+      <div class="panel">
+        <div class="panel-head">
+          <span class="card-title">Server</span>
+          <span class="badge sim" id="server-badge" title="server 還沒提供狀態，數字依 Kyle 報告（G16）的量級產生">ⓘ 模擬數據</span>
+        </div>
+        <div class="card-body">
+          <div class="tiles">
+            <div class="tile">
+              <div class="label">服務中使用者</div>
+              <div class="value" id="users">–</div>
+            </div>
+            <div class="tile">
+              <div class="label">GPU 記憶體</div>
+              <div class="value"><span id="mem">–</span><span class="unit">MiB</span></div>
+              <div id="mem-spark"></div>
+            </div>
+          </div>
+          <div class="section-head"><span class="t">p95 延遲</span><span class="c">近 60 秒 · 刻度 0–200 ms · SLO 1 s</span></div>
+          <div class="rows" id="p95-rows"></div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <span class="card-title">瀏覽器</span>
+          <span class="badge real" title="在這個瀏覽器裡實際量到的數字">● 實測</span>
+        </div>
+        <div class="card-body">
+          <div class="section-head" style="margin-top:0"><span class="t">套用一包的時間</span><span class="c">近 60 包 · 刻度 0–50 ms</span></div>
+          <div class="rows" id="browser-rows">
+            <div class="row browser head"><span>使用者</span><span>趨勢</span><span class="num">最近</span><span class="num">p50</span><span class="num">fps</span></div>
+          </div>
+          <div class="foot">套用 = 解析 + 換算 + 寫入 GPU，到 GPU 完成為止（ms）。</div>
+        </div>
+      </div>
     </aside>
-  </div>
+  </main>
+  <div id="tip"></div>
   <script type="module" src="/src/ssu/multi-view.ts"></script>
 </body>
 </html>
