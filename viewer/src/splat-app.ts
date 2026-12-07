@@ -8,6 +8,7 @@ import { loadGltfFromFile, loadGltfFromURL } from './gltf-loader.ts';
 import { loadSsuFromURL } from './ssu/ssu-loader.ts';
 import { STREAMSPLAT_IMAGE } from './ssu/ssu.ts';
 import { startSsuPlayer } from './ssu/ssu-player.ts';
+import { startSsuExternal } from './ssu/ssu-external.ts';
 import { isDebugInteractionEnabled, setupDebugInteractions } from './debug-interactions.ts';
 
 type ModelFormat = 'ply' | 'gltf' | 'ssu';
@@ -632,6 +633,11 @@ export default async function init(
             if (format === 'ssu' && paramsa.get('ssu_play')) {
                 startSsuPlayer(modelUrl, device, pointcloud, paramsa)
                     .catch((err) => console.error('SSU replay failed:', err));
+            }
+            // G28: or draw the updates the embedding page sends (user.html, monitor.html).
+            if (format === 'ssu' && paramsa.get('ssu_external') === '1') {
+                startSsuExternal(device, pointcloud, paramsa)
+                    .catch((err) => console.error('SSU external mode failed:', err));
             }
         }
     );

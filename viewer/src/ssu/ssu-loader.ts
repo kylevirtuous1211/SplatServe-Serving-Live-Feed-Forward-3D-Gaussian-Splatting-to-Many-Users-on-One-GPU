@@ -9,6 +9,7 @@ import type { PLYObject } from '../ply-loader';
 import { log } from '../utils/simple-console';
 import { PadTo4Bytes } from '../utils/util';
 import { parseSsu, evaluateAt, GS_STRIDE, SH_STRIDE, DEPTH_SQUASH, type EvaluateOptions } from './ssu';
+import { firstExternalUpdate } from './ssu-external';
 
 export function ssuOptionsFromUrl(params: URLSearchParams): { t: number } & EvaluateOptions {
     return {
@@ -20,11 +21,17 @@ export function ssuOptionsFromUrl(params: URLSearchParams): { t: number } & Eval
 
 export async function loadSsuFromURL(url: string, device: GPUDevice, params: URLSearchParams): Promise<PLYObject> {
     const opts = ssuOptionsFromUrl(params);
-    log(`loading SSU1 update from URL... : ${url}`);
+    const external = params.get('ssu_external') === '1';
+    log(external ? 'waiting for the first SSU1 update from the page...' : `loading SSU1 update from URL... : ${url}`);
     const t0 = performance.now();
-    const response = await fetch(url, { cache: 'no-store' });
-    if (!response.ok) throw new Error(`Failed to fetch ${url}: ${response.status} ${response.statusText}`);
-    const buffer = await response.arrayBuffer();
+    let buffer: ArrayBuffer;
+    if (external) {
+        buffer = await firstExternalUpdate();   // ssu-external.ts: the embedding page sends it
+    } else {
+        const response = await fetch(url, { cache: 'no-store' });
+        if (!response.ok) throw new Error(`Failed to fetch ${url}: ${response.status} ${response.statusText}`);
+        buffer = await response.arrayBuffer();
+    }
     const t1 = performance.now();
 
     const update = parseSsu(buffer);

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SplatServe User</title>
+  <link rel="stylesheet" href="/src/ssu/ui.css" />
+  <style>
+    main { grid-template-columns: minmax(0, 1fr) 340px; }
+    .view::before { content: "連線後，第一個重建結果會出現在這裡"; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>SplatServe</h1>
+    <span class="sub">使用者 · 即時 3D 重建</span>
+    <span class="spacer"></span>
+    <span class="chip" id="conn"><span class="dot"></span><span id="conn-text">未連線</span></span>
+    <span class="chip" id="server-chip">–</span>
+  </header>
+  <main>
+    <section class="panel">
+      <div class="panel-head">
+        <span class="swatch" id="swatch" style="background: var(--ink-3)"></span>
+        <span class="name" id="who">重建結果</span>
+        <span class="metrics">
+          <span>keyframe <b id="m-kf">–</b></span>
+          <span>拍照到畫出 <b id="m-e2e">–</b> ms</span>
+          <span><b id="m-fps">–</b> fps</span>
+        </span>
+      </div>
+      <div class="view"><iframe id="viewer" title="重建結果" src="./?model_url=stream.ssu&ssu_external=1&ssu_label=0"></iframe></div>
+    </section>
+    <aside>
+      <div class="panel">
+        <div class="panel-head"><span class="card-title">輸入</span></div>
+        <div class="card-body">
+          <div class="media" id="media">
+            <video id="video" autoplay muted playsinline></video>
+            <canvas id="pattern" width="512" height="288" hidden></canvas>
+          </div>
+          <div class="controls">
+            <div class="seg" role="group" aria-label="輸入來源">
+              <button id="src-camera" class="on">相機</button>
+              <button id="src-pattern">測試圖</button>
+            </div>
+            <span class="spacer" style="flex:1"></span>
+            <button class="btn primary" id="connect">連線</button>
+          </div>
+          <div class="note" id="input-note">server 要求時拍一張，從畫面中間裁成 512 × 288 的 JPEG 上傳。</div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span class="card-title">狀態</span></div>
+        <div class="card-body">
+          <div class="kv">
+            <span>使用者編號</span><span id="s-rank">–</span>
+            <span>每幾秒一張</span><span id="s-period">–</span>
+            <span>預期畫質</span><span id="s-quality">–</span>
+            <span>已上傳</span><span id="s-sent">0</span>
+            <span>已畫出</span><span id="s-shown">0</span>
+            <span>套用一包</span><span id="s-apply">–</span>
+          </div>
+          <div class="section-head"><span class="t">拍照到畫出</span><span class="c">近 60 張 · 刻度 0–500 ms</span></div>
+          <div id="e2e-spark"></div>
+          <div class="note">在這台電腦上量：收到拍照要求到第一次畫出那個結果。</div>
+        </div>
+      </div>
+    </aside>
+  </main>
+  <div id="tip"></div>
+  <script type="module" src="/src/ssu/user-client.ts"></script>
+</body>
+</html>
