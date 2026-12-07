@@ -1,0 +1,219 @@
+// The monitoring dashboard (monitor.html, G28): everything the server reports on /control
+// (issue #20), plus each user's reconstruction when the server forwards results (?preview=1, our
+// proposal in #20).
+//
+// URL parameters: server=ws://localhost:8765, preview=1 (0 turns the pictures off),
+// previews=4 (how many users get a picture; every user still gets a row in the tables).
+import { sparkline, HISTORY, type Spark } from './sparkline';
+import type { SsuStats } from './ssu-apply';
+
+const params = new URLSearchParams(window.location.search);
+const SERVER = (params.get('server') ?? 'ws://localhost:8765').replace(/\/$/, '');
+const PREVIEW = params.get('preview') !== '0';
+const MAX_PREVIEWS = parseInt(params.get('previews') ?? '4');
+const SLO = 1;               // s, p95 end-to-end
+const LOAD_WINDOW = 10;      // s, for the measured load
+const $ = (id: string) => document.getElementById(id)!;
+const colour = (r: number) => (r < 4 ? `var(--series-${r + 1})` : 'var(--ink-2)');   // four validated colours, never cycled
+
+$('server-chip').textContent = SERVER.replace(/^wss?:\/\//, '');
+const tick = () => { $('clock').textContent = new Date().toLocaleTimeString('zh-TW', { hour12: false }); };
+tick(); setInterval(tick, 1000);
+
+function pct(xs: number[], p: number): number {
+    const s = [...xs].sort((a, b) => a - b);
+    return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))];
+}
+const push = (xs: number[], v: number, keep = HISTORY) => { xs.push(v); if (xs.length > keep) xs.shift(); };
+
+// ------------------------------------------------------------------------------------------------
+// Per-user state and its pieces of the page
+// ------------------------------------------------------------------------------------------------
+interface User {
+    rank: number; join: number; period: number; quality: number;
+    e2e: number[]; latency: number[]; resultTimes: number[]; drops: number; lastKf: number;
+    panel?: HTMLElement; frame?: HTMLIFrameElement; ready: boolean; waiting: ArrayBuffer | null;
+    latRow: HTMLElement; thrRow: HTMLElement; e2eSpark: Spark; latSpark: Spark;
+}
+const users = new Map<number, User>();
+let rejected = 0, plannedLoad = 0;
+const services: { t: number; s: number }[] = [];   // (server time, service / batch) of recent results
+const memHistory: number[] = [];
+const memSpark = sparkline('var(--neutral-line)', 'auto', (v) => `${Math.round(v).toLocaleString()} MiB`, '個結果');
+$('mem-spark').appendChild(memSpark.el);
+
+function addUser(s: { rank: number; join: number; period: number; quality: number }) {
+    if (users.has(s.rank)) return;
+    const r = s.rank;
+    const who = `<span class="who"><span class="swatch" style="background:${colour(r)}"></span>user ${r}</span>`;
+    const latRow = document.createElement('div');
+    latRow.className = 'row lat';
+    latRow.innerHTML = `${who}<span data-k="spark"></span><span class="num" data-k="p50">–</span><span class="num" data-k="p95">–</span><span class="num" data-k="s"></span>`;
+    const thrRow = document.createElement('div');
+    thrRow.className = 'row thr';
+    thrRow.innerHTML = `${who}<span data-k="spark"></span><span class="num" data-k="rate">–</span><span class="num muted" data-k="drop">0</span>`;
+    const e2eSpark = sparkline(colour(r), 500, (v) => `${v.toFixed(0)} ms`, '張');
+    const latSpark = sparkline(colour(r), 200, (v) => `${v.toFixed(0)} ms`, '張');
+    latRow.querySelector('[data-k="spark"]')!.appendChild(e2eSpark.el);
+    thrRow.querySelector('[data-k="spark"]')!.appendChild(latSpark.el);
+    insertSorted($('lat-rows'), latRow, r);
+    insertSorted($('thr-rows'), thrRow, r);
+
+    const u: User = { ...s, e2e: [], latency: [], resultTimes: [], drops: 0, lastKf: -1, ready: false, waiting: null, latRow, thrRow, e2eSpark, latSpark };
+    if (r < MAX_PREVIEWS) {
+        const panel = document.createElement('div');
+        panel.className = 'panel';
+        panel.dataset.rank = String(r);
+        panel.innerHTML = `
+          <div class="panel-head">
+            <span class="swatch" style="background:${colour(r)}"></span><span class="name">user ${r}</span>
+            <span class="metrics"><span>keyframe <b data-k="kf">–</b></span><span>端到端 <b data-k="e2e">–</b> ms</span><span><b data-k="fps">–</b> fps</span></span>
+          </div>
+          <div class="view${PREVIEW ? '' : ' nopreview'}">${PREVIEW ? `<iframe title="user ${r}" src="./?model_url=stream.ssu&ssu_external=1&ssu_label=0"></iframe>` : ''}</div>`;
+        insertSorted($('grid'), panel, r);
+        u.panel = panel;
+        u.frame = panel.querySelector('iframe') ?? undefined;
+    }
+    users.set(r, u);
+    $('empty').style.display = 'none';
+}
+
+function insertSorted(parent: HTMLElement, el: HTMLElement, rank: number) {
+    el.dataset.rank = String(rank);
+    const after = [...parent.children].find((c) => (c as HTMLElement).dataset.rank !== undefined && Number((c as HTMLElement).dataset.rank) > rank);
+    parent.insertBefore(el, after ?? null);
+}
+
+function removeUser(rank: number) {
+    const u = users.get(rank);
+    if (!u) return;
+    u.panel?.remove(); u.latRow.remove(); u.thrRow.remove();
+    users.delete(rank);
+    if (users.size === 0) $('empty').style.display = '';
+}
+
+// ------------------------------------------------------------------------------------------------
+// Previews: forward each forwarded SSU1 result to that user's viewer iframe, newest only
+// ------------------------------------------------------------------------------------------------
+function ssuUser(buf: ArrayBuffer): { user: number; fake: boolean } | null {
+    const v = new DataView(buf);
+    if (buf.byteLength < 8 || v.getUint32(0, false) !== 0x53535531) return null;   // "SSU1"
+    const h = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, v.getUint32(4, true))));
+    return { user: h.user, fake: !!h.fake };
+}
+
+function toViewer(u: User, buffer: ArrayBuffer) {
+    if (!u.frame) return;
+    if (!u.ready) { u.waiting = buffer; return; }
+    u.frame.contentWindow!.postMessage({ type: 'ssu', buffer }, window.location.origin, [buffer]);
+}
+
+window.addEventListener('message', (e: MessageEvent) => {
+    if (e.origin !== window.location.origin) return;
+    const u = [...users.values()].find((x) => x.frame && x.frame.contentWindow === e.source);
+    if (!u) return;
+    if (e.data?.type === 'ssu-ready') {
+        u.ready = true;
+        if (u.waiting) { const b = u.waiting; u.waiting = null; toViewer(u, b); }
+    } else if (e.data?.type === 'ssu-shown') {
+        u.frame!.classList.add('ready');
+    }
+});
+
+// ------------------------------------------------------------------------------------------------
+// Events from /control
+// ------------------------------------------------------------------------------------------------
+function onEvent(m: any) {
+    if (['snapshot', 'admitted', 'rejected', 'left'].includes(m.event)) queueMicrotask(render);   // show joins and leaves at once
+    switch (m.event) {
+        case 'snapshot':
+            for (const r of [...users.keys()]) removeUser(r);
+            m.users.forEach(addUser);
+            plannedLoad = m.load;
+            break;
+        case 'admitted': addUser(m); plannedLoad = m.load; break;
+        case 'rejected': rejected++; plannedLoad = m.load; break;
+        case 'left': removeUser(m.rank); break;
+        case 'config': {
+            const u = users.get(m.rank);
+            if (u) { u.period = m.period; u.quality = m.quality; }
+            plannedLoad = m.load;
+            break;
+        }
+        case 'update': {
+            const u = users.get(m.rank);
+            if (u) { push(u.latency, m.latency * 1000); push(u.resultTimes, m.t, 200); u.lastKf = m.keyframe; }
+            services.push({ t: m.t, s: m.service / m.batch });
+            push(memHistory, m.reserved / 2 ** 20);
+            break;
+        }
+        case 'shown': { const u = users.get(m.rank); if (u) push(u.e2e, m.e2e * 1000); break; }
+        case 'drop': { const u = users.get(m.rank); if (u && m.stage === 'send') u.drops++; break; }
+        case 'error':
+            $('banner').textContent = `server 錯誤：${m.msg}`;
+            $('banner').style.display = 'block';
+            break;
+    }
+}
+
+function render() {
+    const now = Date.now() / 1000;
+    $('users').textContent = String(users.size);
+    $('rejected').textContent = String(rejected);
+    if (memHistory.length) { $('mem').textContent = Math.round(memHistory[memHistory.length - 1]).toLocaleString(); memSpark.update(memHistory); }
+    while (services.length && services[0].t < now - LOAD_WINDOW) services.shift();
+    const real = services.reduce((a, x) => a + x.s, 0) / LOAD_WINDOW;
+    $('load-plan').textContent = `${(plannedLoad * 100).toFixed(0)}%`;
+    $('load-real').textContent = `${(real * 100).toFixed(0)}%`;
+    ($('load-bar') as HTMLElement).style.width = `${Math.min(100, real * 100)}%`;
+
+    for (const u of users.values()) {
+        const q = (row: HTMLElement, k: string) => row.querySelector(`[data-k="${k}"]`) as HTMLElement;
+        u.e2eSpark.update(u.e2e);
+        u.latSpark.update(u.latency);
+        if (u.e2e.length) {
+            const p95 = pct(u.e2e, 95);
+            q(u.latRow, 'p50').textContent = `${pct(u.e2e, 50).toFixed(0)} ms`;
+            q(u.latRow, 'p95').textContent = `${p95.toFixed(0)} ms`;
+            q(u.latRow, 's').innerHTML = p95 <= SLO * 1000 ? '<span class="status ok">✓ 達標</span>' : '<span class="status bad">✕ 超標</span>';
+        }
+        const recent = u.resultTimes.filter((t) => t > now - LOAD_WINDOW).length / LOAD_WINDOW;
+        q(u.thrRow, 'rate').textContent = `${recent.toFixed(1)} / ${(1 / u.period).toFixed(1)}`;
+        q(u.thrRow, 'drop').textContent = String(u.drops);
+        if (u.panel) {
+            q(u.panel, 'kf').textContent = u.lastKf >= 0 ? String(u.lastKf) : '–';
+            q(u.panel, 'e2e').textContent = u.e2e.length ? u.e2e[u.e2e.length - 1].toFixed(0) : '–';
+            const stats = (u.frame?.contentWindow as any)?.__ssu as SsuStats | undefined;
+            q(u.panel, 'fps').textContent = stats?.fps ? String(stats.fps) : '–';
+        }
+    }
+}
+setInterval(render, 500);
+
+// ------------------------------------------------------------------------------------------------
+// Connection, reconnecting every 2 s while the server is away
+// ------------------------------------------------------------------------------------------------
+function setLive(text: string, cls: '' | 'live' | 'wait' | 'bad') {
+    $('live-text').textContent = text;
+    $('live').className = `chip ${cls}`;
+}
+
+function connect() {
+    const ws = new WebSocket(`${SERVER}/control${PREVIEW ? '?preview=1' : ''}`);
+    ws.binaryType = 'arraybuffer';
+    setLive('連線中', 'wait');
+    ws.onopen = () => setLive('LIVE', 'live');
+    ws.onmessage = (e) => {
+        if (e.data instanceof ArrayBuffer) {
+            const h = ssuUser(e.data);
+            if (!h) return;
+            if (h.fake) $('fake-badge').style.display = '';
+            const u = users.get(h.user);
+            if (u) toViewer(u, e.data);
+            return;
+        }
+        onEvent(JSON.parse(e.data));
+    };
+    ws.onclose = () => { setLive('server 離線，重試中', 'bad'); setTimeout(connect, 2000); };
+}
+connect();
