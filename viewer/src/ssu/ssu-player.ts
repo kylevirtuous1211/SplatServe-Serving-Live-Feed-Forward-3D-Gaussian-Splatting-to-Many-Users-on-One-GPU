@@ -15,6 +15,7 @@ import type { PLYObject } from '../ply-loader';
 import { log } from '../utils/simple-console';
 import { ssuOptionsFromUrl } from './ssu-loader';
 import { createApplier } from './ssu-apply';
+import type { GaussianRenderer } from '../gaussian-renderer';
 
 export type { SsuStats } from './ssu-apply';
 
@@ -32,7 +33,8 @@ function overlay(): HTMLDivElement {
     return div;
 }
 
-export async function startSsuPlayer(firstUrl: string, device: GPUDevice, pc: PLYObject, params: URLSearchParams): Promise<void> {
+export async function startSsuPlayer(firstUrl: string, device: GPUDevice, pc: PLYObject, params: URLSearchParams,
+    renderer: GaussianRenderer | null = null): Promise<void> {
     const count = parseInt(params.get('ssu_play') ?? '60');
     const period = parseFloat(params.get('ssu_period') ?? '1000');
     const offset = parseFloat(params.get('ssu_offset') ?? '0');
@@ -59,7 +61,7 @@ export async function startSsuPlayer(firstUrl: string, device: GPUDevice, pc: PL
     log(`▶️ replay: ${buffers.length} updates from ${dir}, ${mb.toFixed(1)} MB, loaded in ${(performance.now() - t0).toFixed(0)} ms`);
     if (buffers.length === 0) return;
 
-    const { apply, stats } = createApplier(device, pc, opts);
+    const { apply, stats } = createApplier(device, pc, opts, { renderer, params });
     const label = overlay();
     if (params.get('ssu_label') === '0') label.style.display = 'none';
     let index = 0;

@@ -27,9 +27,10 @@ const C_SIZE_RENDER_SETTINGS_BUFFER = RENDER_SETTINGS_SIZE;
 //  5: sort (final scatter) end
 //  6: render begin
 //  7: render end
+//  8, 9: G33, the pre_frame pass (StreamSplat evaluation on the GPU) begin and end, when it ran
 // The old value was 7 which caused ring buffer misalignment (we accessed index 7
 // while only reserving 0..6). This produced NaN / negative timings.
-const C_TIMESTAMP_COUNT = 8; // Total number of timestamps used in the pipeline
+const C_TIMESTAMP_COUNT = 10; // Total number of timestamps used in the pipeline (8 + G33's pre_frame pass)
 // Splat size depends on ply_precision:
 // f32: 6 x f32 = 24 bytes (v_0 as vec2<f32>, v_1 as vec2<f32>, center_ndc as vec2<f32>)
 // f16: 3 x u32 = 12 bytes (v_0 packed, v_1 packed, center_ndc packed)
@@ -190,6 +191,11 @@ export class GaussianRenderer implements GaussianRenderers {
 
     // Background behind the Gaussians. G28: StreamSplat composites over grey 0.5, set by splat-app.
     public clear_color: [number, number, number, number] = [0, 0, 0, 0];
+
+    // G33: work recorded at the start of every frame, before culling (the StreamSplat evaluation at the
+    // frame's time). Returns whether it recorded a pass; with timestamp-query it gets slots 8 and 9.
+    public pre_frame?: (encoder: GPUCommandEncoder, timestampWrites?: GPUComputePassTimestampWrites) => boolean;
+    private preFrameRan = new Uint8Array(200);
 
     // --- Core Resources ---
     public camera_buffer: GPUBuffer;
@@ -753,6 +759,10 @@ export class GaussianRenderer implements GaussianRenderers {
         const tq = this.timeQueryEnabled;
         const offsetFrameIndex = (this.lastFrame + this.frameCount) % this.queryCapacityFrames;
         const base = offsetFrameIndex * this.queriesPerFrame;
+        if (this.pre_frame) {
+            const ran = this.pre_frame(encoder, tq ? { querySet: this.querySet, beginningOfPassWriteIndex: base + 8, endOfPassWriteIndex: base + 9 } : undefined);
+            this.preFrameRan[offsetFrameIndex] = ran ? 1 : 0;
+        }
         // First do culling and index compaction, then write indirect dispatch triples based on keys_size
         {
             encoder.clearBuffer(this.sort_info_buffer, 0, 4);
@@ -905,6 +915,7 @@ export class GaussianRenderer implements GaussianRenderers {
         preprocess_ms: number[],
         sort_ms: number[],
         render_ms: number[],
+        pre_frame_ms: number[],   // G33: 0 for frames where pre_frame recorded nothing
     }> {
         if (!this.timeQueryEnabled) {
             throw new Error('readBreakdown() requires timestamp-query feature');
@@ -926,6 +937,7 @@ export class GaussianRenderer implements GaussianRenderers {
         const preprocess_ms: number[] = [];
         const sort_ms: number[] = [];
         const render_ms: number[] = [];
+        const pre_frame_ms: number[] = [];
 
         for (let f = 0; f < framesToRead; f++) {
             const slot = (startSlot + f) % this.queryCapacityFrames;
@@ -936,6 +948,8 @@ export class GaussianRenderer implements GaussianRenderers {
             preprocess_ms.push(Number(times[b + 3] - times[b + 2]) / 1e6);
             sort_ms.push(Number(times[b + 5] - times[b + 4]) / 1e6);
             render_ms.push(Number(times[b + 7] - times[b + 6]) / 1e6);
+            const ran = this.preFrameRan[slot] === 1 && times[b + 9] >= times[b + 8] && times[b + 8] !== 0n;
+            pre_frame_ms.push(ran ? Number(times[b + 9] - times[b + 8]) / 1e6 : 0);
         }
 
         this.resultBuffer.unmap();
@@ -943,7 +957,7 @@ export class GaussianRenderer implements GaussianRenderers {
         this.lastFrame += this.frameCount;
         this.frameCount = 0;
 
-        return { cull_ms, preprocess_ms, sort_ms, render_ms };
+        return { cull_ms, preprocess_ms, sort_ms, render_ms, pre_frame_ms };
     }
 
     /**

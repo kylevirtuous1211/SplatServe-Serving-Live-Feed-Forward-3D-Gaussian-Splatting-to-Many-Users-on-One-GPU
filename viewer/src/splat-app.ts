@@ -628,21 +628,21 @@ export default async function init(
             if (rendererParam) {
                 params.renderer = rendererParam as any;
             }
-            await init(pointcloud);
+            const gaussianRenderer = await init(pointcloud);
             // G28 Phase 4: replay recorded updates into the same buffers, one per second.
             if (format === 'ssu' && paramsa.get('ssu_play')) {
-                startSsuPlayer(modelUrl, device, pointcloud, paramsa)
+                startSsuPlayer(modelUrl, device, pointcloud, paramsa, gaussianRenderer)
                     .catch((err) => console.error('SSU replay failed:', err));
             }
             // G28: or draw the updates the embedding page sends (user.html, monitor.html).
             if (format === 'ssu' && paramsa.get('ssu_external') === '1') {
-                startSsuExternal(device, pointcloud, paramsa)
+                startSsuExternal(device, pointcloud, paramsa, gaussianRenderer)
                     .catch((err) => console.error('SSU external mode failed:', err));
             }
         }
     );
 
-    async function init(pointcloud: PLYObject) {
+    async function init(pointcloud: PLYObject): Promise<GaussianRenderer | null> {
         // ---- Lazy (on-demand) renderer instantiation ----
         let gaussian_renderer: GaussianRenderer | null = null;
         let pointcloud_renderer: PointCloudRenderer | null = null;
@@ -794,7 +794,7 @@ export default async function init(
                 const bCtx = { server: benchServer, device: benchDevice, scene: benchScene, config: benchConfig };
                 await runEvalBreakdownMode(device, context, renderer as GaussianRenderers, evalWarmup, evalFrames, bCtx);
             }
-            return; // Don't start interactive loop
+            return null; // Don't start interactive loop
         }
 
         let last_time = performance.now();
@@ -843,6 +843,7 @@ export default async function init(
             requestAnimationFrame(frame);
         }
         requestAnimationFrame(frame);
+        return gaussian_renderer;   // G28/G33: the SSU modes hook into it (pre_frame, GPU timestamps)
     }
 
 }

@@ -14,6 +14,7 @@
 import type { PLYObject } from '../ply-loader';
 import { ssuOptionsFromUrl } from './ssu-loader';
 import { createApplier, afterNextDrawnFrame } from './ssu-apply';
+import type { GaussianRenderer } from '../gaussian-renderer';
 
 let pending: ArrayBuffer | null = null;
 let wake: (() => void) | null = null;
@@ -52,8 +53,9 @@ export async function firstExternalUpdate(): Promise<ArrayBuffer> {
     return b;
 }
 
-export async function startSsuExternal(device: GPUDevice, pc: PLYObject, params: URLSearchParams): Promise<void> {
-    const { apply } = createApplier(device, pc, ssuOptionsFromUrl(params));
+export async function startSsuExternal(device: GPUDevice, pc: PLYObject, params: URLSearchParams,
+    renderer: GaussianRenderer | null = null): Promise<void> {
+    const { apply } = createApplier(device, pc, ssuOptionsFromUrl(params), { renderer, params });
     if (first) { pending = pending ?? first; first = null; }
     for (;;) {
         const buffer = await next();

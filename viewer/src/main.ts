@@ -24,7 +24,9 @@ document.body.classList.toggle('viewer-mode', pageParams.has('model_url'));
   const features_list: GPUFeatureName[] = [];
   // eval=2 (Raw mode): must NOT request timestamp-query to avoid GPU observation overhead
   // eval=3 (Breakdown mode) and all other modes: request timestamp-query
-  if (evalParam === '3' && adapter.features.has('timestamp-query')) {
+  // G33: gpu_timing=1 asks for GPU timestamps too, for the per-stage GPU time of the measured views
+  const gpuTiming = new URLSearchParams(window.location.search).get('gpu_timing') === '1';
+  if ((evalParam === '3' || gpuTiming) && adapter.features.has('timestamp-query')) {
     features_list.push('timestamp-query');
   }
   // if support f16
