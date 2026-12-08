@@ -1237,6 +1237,68 @@ python3 -c 'import json; m=json.load(open("outputs/reproduce/G18/metrics.json"))
 
 ---
 
+## G28 - The browser viewer adds about 50 ms (p50) between the server's result and the user's screen, applies an update in 9-10 ms and holds 60 fps with one view or four views in one page
+
+**Question.**
+Issue #3. The server side's latency is known (G16, G20); the browser's part never was.
+On one desktop, how long does the viewer take to apply one StreamSplat update, how smooth are its frames, and how long from a keyframe's release to the user seeing its result?
+And does one page drawing four users' results (the monitor) cost frames?
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (c275daa), approved in plan mode on 2026-12-08; amended the same day after a failed first attempt (62251e3, approved in the conversation because the plan-approval dialog failed; predictions unchanged).
+- Browser side only, no GPU server: `viewer/` (WebSplatter @ 16bb06e plus `viewer/src/ssu/`) against `viewer/ssu/fake-server.mjs`, which speaks #20's protocol and answers each keyframe with one of G20's q8 recordings after a made-up service time (65 ms +- 10%). Server, page server and browser run on the same machine, so there is no network and one clock.
+- Machine: desktop, Ryzen 7 7700, 31 GB, NVIDIA RTX 3060 12 GB (driver 610.88), Windows 11 26H2, Chrome 158.0.8127.37 (WebGPU adapter nvidia / ampere), WSL2 for the servers (Node 18.19.1); one display reported at 59 Hz (16.9 ms).
+- Arm A: one user, `user.html` with the moving test pattern (no camera here), `--capacity 1`. Arm B: `monitor.html` drawing four users' forwarded results (`/control?preview=1`, four iframes, one GPUDevice each), `--sim-users 4`. Each arm 2 runs of 60 s after a 5 s warm-up, one page open at a time, in front.
+- Measured in the page: apply time (parse + evaluate + `writeBuffer` until `onSubmittedWorkDone`), the interval between animation frames, and in arm A capture request to first drawn frame. From the server's `--log`: `update.latency` (release to server end) and `shown.e2e` (release to the browser's `shown`); browser part = e2e - latency for the same keyframe. `shown` is sent after two animation frames and `onSubmittedWorkDone`, so it lands up to about two frames after the frame that first shows the result.
+- Validity (the amendment): a page that turns hidden throws its window away and warms up again; a view counts only with >= 90% of the display's frames and of the updates sent.
+- First attempt, 2026-12-08 12:08-12:15Z, thrown away: the Chrome window was covered by another window during the runs, Chrome on Windows stopped drawing it, and the views applied 0-25 updates and drew 1-1,402 frames in 60 s. Kept at `outputs/viewer/G28-attempt1-occluded`; all four runs fail the validity rule.
+- Runs: 2026-12-08 13:23:10-13:31:55Z at 62251e3. Arm B run 2 threw away one window (the page was hidden once) and measured a full 60 s after it.
+
+**Command.**
+```
+bash experiments/viewer/run_G28_viewer-browser.sh           # prints the four URLs to open in Chrome, then the tables
+bash experiments/viewer/run_G28_viewer-browser.sh metrics   # re-derives outputs/viewer/G28/metrics.json
+```
+
+**Result.**
+Every view of every run is valid (3,592-3,602 frames, 59-60 updates in 60 s).
+
+| Run | Views | Apply to GPU done p50 / p95 (ms) | CPU part p50 (ms) | Frame interval p50 / p99 (ms) | fps |
+|---|---|---|---|---|---|
+| A 1 | 1 | 9.3 / 13.6 | 8.5 | 16.7 / 16.7 | 60.0 |
+| A 2 | 1 | 9.7 / 15.3 | 9.0 | 16.7 / 16.7 | 59.8 |
+| B 1 | 4 | 9.2-10.3 / 15.6-17.0 | 8.5-9.2 | 16.7 / 16.8 | 60.0 |
+| B 2 | 4 | 9.1-9.4 / 14.4-15.0 | 8.2-8.6 | 16.7 / 16.8 | 60.0 |
+
+| Arm A | Results | End to end p50 / p95 (ms) | Server p50 (ms) | Browser part p50 / p95 (ms) | Capture to drawn p50 (ms, page clock) |
+|---|---|---|---|---|---|
+| Run 1 | 59 | 120 / 123 | 65 | 53 / 60 | 126 |
+| Run 2 | 59 | 107 / 123 | 65 | 47 / 58 | 121 |
+
+- Applying an update is almost all CPU: 8-9 ms of the 9-10 ms is parsing and evaluating 73,728 Gaussians in JavaScript; the GPU copy adds about 1 ms.
+- Four views in one page cost nothing measurable on this GPU: each view still applies in 9-10 ms and every frame comes at the display's rate.
+- The browser part, 47-53 ms at p50, is the apply (about 10 ms) plus waiting for the frame that draws it and the two-frame wait before `shown` (2-3 frames at 16.7 ms); end to end stays near 120 ms against the 1 s SLO.
+
+**Against the predictions registered in the runner header.**
+- P1 apply p50 <= 20 ms in every view: **holds** (9.1-10.3 ms).
+- P2 arm A frame interval p50 within 10% of the refresh interval, p99 <= 2x: **holds** (16.7 / 16.7 ms against 16.9 ms).
+- P3 arm B frame interval p99 <= 2x the refresh interval: **holds** (16.8 ms).
+- P4 arm A end to end p95 <= 250 ms: **holds** (123 ms).
+- P5 arm A browser part p50 <= 80 ms: **holds** (47-53 ms).
+
+**Cost.**
+About 10 minutes of a person opening four pages, plus the failed attempt; no GPU server.
+
+**What it does not show.**
+- The real server, network and camera: the fake server's 65 ms service time stands in for the GPU, all on one machine. With the real server the server part is G16/G20's, plus the network.
+- Headroom: the display's vsync caps frames at 59-60 Hz, so a 60 fps result says only that the viewer keeps up, not how much faster it could go. A heavier view, or more views, is #8 (shared GPUDevice, a noisy neighbour).
+- One machine, one browser, one clip shape (73,728 Gaussians, q8).
+
+**What it overturns.**
+Nothing; it is the first measurement of the browser side.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
