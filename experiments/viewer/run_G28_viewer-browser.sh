@@ -25,7 +25,15 @@
 # protocol check's scripted Node users (no drawing) saw e2e 74-123 ms with the fake service time. Frame times have
 # not been measured. Approved in plan mode on 2026-12-08 (plan moonlit-foraging-glacier).
 #
-# Predictions (each must hold in every run):
+# Amendment, approved in the conversation on 2026-12-08 (the plan-approval dialog failed; same plan file): the first
+# attempt (outputs/viewer/G28-attempt1-occluded) measured Chrome's power saving, not the viewer: the window was covered
+# by another one, Chrome on Windows stops drawing such a window, and the views applied 0-25 updates and drew 1-1,402
+# frames in 60 s. Now a page that turns hidden (tab switched, minimised, covered) during warm-up or measurement throws
+# that window away and warms up again when visible (measure.ts guardVisibility); and a view counts only with >= 90% of
+# the frames the slowest display shows and >= 90% of the updates sent (g28-metrics.mjs), else the run is invalid,
+# left out of the predictions, and `metrics` exits 4. The predictions are unchanged.
+#
+# Predictions (each must hold in every valid run):
 #   P1 apply time (to GPU done) p50 <= 20 ms in every view of both arms.
 #   P2 arm A frame interval p50 within +-10% of a display's refresh interval, and p99 <= 2x that interval.
 #   P3 arm B frame interval p99 <= 2x the refresh interval in every view.

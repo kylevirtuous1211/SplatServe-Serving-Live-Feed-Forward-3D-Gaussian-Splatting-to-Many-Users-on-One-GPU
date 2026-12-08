@@ -40,14 +40,22 @@ function events(arm, start, end) {
         .filter((e) => e.t >= start && e.t <= end);
 }
 
+// Validity (G28 amendment, 2026-12-08): a view whose page was not drawing the whole window measured the browser's
+// power saving. Each view needs >= 90% of the frames the slowest display would show and >= 90% of the updates sent.
+const PERIOD = 1;   // s, the fake server's --period in both arms
+const minHz = Math.min(...(meta.refreshHz ?? []).filter((hz) => hz > 0));
+const validView = (v, seconds) => v.frames >= 0.9 * seconds * minHz && v.applies >= 0.9 * seconds / PERIOD;
+
 const runs = fs.readdirSync(path.join(OUT, 'metrics')).filter((f) => /^[AB]-run\d+\.json$/.test(f)).sort();
 const result = { meta, refreshIntervalsMs: intervals.map(r1), runs: {}, predictions: {} };
 
 for (const f of runs) {
     const m = read(path.join('metrics', f));
     const key = f.replace('.json', '');
-    const r = { arm: m.arm, run: m.run, seconds: r1(m.end - m.start), adapter: m.env?.adapter, userAgent: m.env?.userAgent,
+    const r = { arm: m.arm, run: m.run, seconds: r1(m.end - m.start), restarts: m.restarts ?? 0, adapter: m.env?.adapter, userAgent: m.env?.userAgent,
         views: m.views.map((v) => ({ rank: v.rank ?? m.rank ?? v.user, ...viewSummary(v) })) };
+    r.views.forEach((v) => { v.valid = validView(v, r.seconds); });
+    r.valid = r.views.length > 0 && r.views.every((v) => v.valid);
     if (m.arm === 'A') {
         // End to end from the server's own events: release -> first drawn (shown.e2e); server part from update.latency.
         const ev = events('A', m.start, m.end + 2);
@@ -67,10 +75,12 @@ for (const f of runs) {
 }
 
 // The registered predictions (runner header): every run must satisfy each to hold.
-const all = Object.values(result.runs);
+const all = Object.values(result.runs).filter((r) => r.valid);   // predictions are judged on valid runs only
+const invalid = Object.entries(result.runs).filter(([, r]) => !r.valid).map(([k]) => k);
+result.invalid = invalid;
 const A = all.filter((r) => r.arm === 'A'), B = all.filter((r) => r.arm === 'B');
 const views = (rs) => rs.flatMap((r) => r.views);
-const holds = (xs, ok) => xs.length > 0 && xs.every(ok);
+const holds = (xs, ok) => (xs.length === 0 ? null : xs.every(ok));   // null: no valid run to judge
 result.predictions = {
     P1: holds(views(all), (v) => v.applyGpuP50 <= 20),
     P2: holds(views(A), (v) => Math.abs(v.frameP50 - nearest(v.frameP50)) <= 0.1 * nearest(v.frameP50) && v.frameP99 <= 2 * nearest(v.frameP50)),
@@ -84,10 +94,10 @@ fs.writeFileSync(path.join(OUT, 'metrics.json'), JSON.stringify(result, null, 2)
 console.log(`G28 · ${meta.date} · ${meta.gpu} · displays ${(meta.refreshHz ?? []).join(', ')} Hz · commit ${meta.commit}${meta.dirty ? ' (dirty)' : ''}`);
 const ua = all[0]?.userAgent?.match(/Chrome\/[\d.]+/)?.[0];
 if (ua) console.log(`browser ${ua}, adapter ${JSON.stringify(all[0].adapter)}`);
-console.log('\nrun       view  applies  apply GPU p50/p95  CPU p50  frames  frame p50/p99    fps');
+console.log('\n(! = invalid)\nrun       view  applies  apply GPU p50/p95  CPU p50  frames  frame p50/p99    fps');
 for (const [key, r] of Object.entries(result.runs)) {
     for (const v of r.views) {
-        console.log(`${key.padEnd(9)} ${String(v.rank).padStart(4)}  ${String(v.applies).padStart(7)}  ${String(v.applyGpuP50).padStart(8)} / ${String(v.applyGpuP95).padEnd(6)}  ${String(v.applyCpuP50).padStart(7)}`
+        console.log(`${(v.valid ? ' ' : '!') + key.padEnd(8)} ${String(v.rank).padStart(4)}  ${String(v.applies).padStart(7)}  ${String(v.applyGpuP50).padStart(8)} / ${String(v.applyGpuP95).padEnd(6)}  ${String(v.applyCpuP50).padStart(7)}`
             + `  ${String(v.frames).padStart(6)}  ${String(v.frameP50).padStart(6)} / ${String(v.frameP99).padEnd(6)}  ${String(v.fps).padStart(5)}`);
     }
 }
@@ -95,4 +105,9 @@ console.log('\narm A    results  e2e p50/p95 (ms)  server p50  browser p50/p95  
 for (const r of A) {
     console.log(`run ${r.run}    ${String(r.results).padStart(7)}  ${String(r.e2eP50).padStart(7)} / ${String(r.e2eP95).padEnd(7)}  ${String(r.serverP50).padStart(10)}  ${String(r.browserP50).padStart(7)} / ${String(r.browserP95).padEnd(7)}  ${r.captureToShownP50}`);
 }
-console.log('\npredictions:', Object.entries(result.predictions).map(([k, v]) => `${k} ${v ? 'holds' : 'REFUTED'}`).join(', '));
+console.log('\npredictions (valid runs only):', Object.entries(result.predictions).map(([k, v]) => `${k} ${v === null ? 'not judged' : v ? 'holds' : 'REFUTED'}`).join(', '));
+if (invalid.length) {
+    console.log(`\nINVALID (too few frames or updates, the page was not drawing): ${invalid.join(', ')}`);
+    console.log(`  need >= ${Math.ceil(0.9 * 60 * minHz)} frames and >= ${Math.ceil(0.9 * 60 / PERIOD)} updates per view in 60 s; measure those runs again`);
+    process.exit(4);
+}

@@ -11,7 +11,7 @@
 // source=camera|pattern, connect=1 to connect on load, measure=<s> for G28's measurement (measure.ts).
 import { sparkline, HISTORY } from './sparkline';
 import type { SsuStats } from './ssu-apply';
-import { measureConfig, environment, clearStats, snapshotStats, banner, report } from './measure';
+import { measureConfig, environment, clearStats, snapshotStats, banner, report, guardVisibility, INTERRUPTED_TEXT } from './measure';
 
 const params = new URLSearchParams(window.location.search);
 const SERVER = (params.get('server') ?? 'ws://localhost:8765').replace(/\/$/, '');
@@ -21,9 +21,9 @@ const $ = (id: string) => document.getElementById(id)!;
 // G28 measurement: warm up after the first drawn result, clear the statistics, measure, report.
 const MEASURE = measureConfig(params, SERVER);
 const card = MEASURE ? banner() : null;
-let phase: 'idle' | 'warmup' | 'measuring' | 'done' = 'idle';
+let phase: 'idle' | 'warmup' | 'measuring' | 'paused' | 'done' = 'idle';
 const measuredE2e: number[] = [];
-let windowStart = 0;
+let windowStart = 0, timer = 0, restarts = 0;
 
 $('server-chip').textContent = SERVER.replace(/^wss?:\/\//, '');
 
@@ -205,8 +205,12 @@ const viewerStats = () => (viewer.contentWindow as any)?.__ssu as SsuStats | und
 function startWarmup() {
     phase = 'warmup';
     card!.countdown('暖機', MEASURE!.warmup);
-    setTimeout(startMeasuring, MEASURE!.warmup * 1000);
+    timer = window.setTimeout(startMeasuring, MEASURE!.warmup * 1000);
 }
+
+if (MEASURE) guardVisibility(() => phase === 'warmup' || phase === 'measuring',
+    () => { clearTimeout(timer); phase = 'paused'; restarts++; card!.say(INTERRUPTED_TEXT, 'var(--warning)'); },
+    () => startWarmup());
 
 function startMeasuring() {
     const stats = viewerStats();
@@ -215,7 +219,7 @@ function startMeasuring() {
     windowStart = Date.now() / 1000;
     phase = 'measuring';
     card!.countdown(`量測中（條件 ${MEASURE!.arm}，第 ${MEASURE!.run} 次）`, MEASURE!.seconds);
-    setTimeout(finish, MEASURE!.seconds * 1000);
+    timer = window.setTimeout(finish, MEASURE!.seconds * 1000);
 }
 
 async function finish() {
@@ -227,7 +231,7 @@ async function finish() {
     try {
         await report(MEASURE!, {
             page: 'user', arm: MEASURE!.arm, run: MEASURE!.run, start: windowStart, end, rank,
-            source, sent, shown: shownCount, env: await environment(),
+            source, sent, shown: shownCount, restarts, env: await environment(),
             views: stats ? [snapshotStats(stats)] : [], captureToShownMs: measuredE2e,
         });
         card!.say('完成 ✓ 數字已送出，可以關掉這個分頁', 'var(--good)');

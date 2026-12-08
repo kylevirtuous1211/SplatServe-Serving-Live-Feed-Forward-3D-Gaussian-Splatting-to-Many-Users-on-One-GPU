@@ -72,3 +72,17 @@ export async function report(cfg: MeasureConfig, payload: object): Promise<void>
     const r = await fetch(cfg.metricsUrl, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: JSON.stringify(payload) });
     if (!r.ok) throw new Error(`${cfg.metricsUrl}: ${r.status}`);
 }
+
+// Browsers stop drawing a page nobody can see: a hidden tab, a minimised window, or (Chrome on Windows) a window
+// fully covered by another one all report visibilityState 'hidden' and get no animation frames. A window measured
+// like that measures the browser's power saving, not the viewer, so it is thrown away (G28 amendment, 2026-12-08):
+// `interrupt` runs when the page is hidden while `active()` holds, `resume` when it is visible again.
+export function guardVisibility(active: () => boolean, interrupt: () => void, resume: () => void) {
+    let interrupted = false;
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden' && active()) { interrupted = true; interrupt(); }
+        else if (document.visibilityState === 'visible' && interrupted) { interrupted = false; resume(); }
+    });
+}
+
+export const INTERRUPTED_TEXT = '分頁被遮住或切走，這次不算；切回來後會自動重新暖機';

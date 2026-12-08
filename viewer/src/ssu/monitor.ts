@@ -7,7 +7,7 @@
 // measure=<s> with expect=<n> for G28's measurement: starts once n pictures are drawn (measure.ts).
 import { sparkline, HISTORY, type Spark } from './sparkline';
 import type { SsuStats } from './ssu-apply';
-import { measureConfig, environment, clearStats, snapshotStats, banner, report } from './measure';
+import { measureConfig, environment, clearStats, snapshotStats, banner, report, guardVisibility, INTERRUPTED_TEXT } from './measure';
 
 const params = new URLSearchParams(window.location.search);
 const SERVER = (params.get('server') ?? 'ws://localhost:8765').replace(/\/$/, '');
@@ -22,8 +22,8 @@ const $ = (id: string) => document.getElementById(id)!;
 const MEASURE = measureConfig(params, SERVER);
 const EXPECT = parseInt(params.get('expect') ?? String(MAX_PREVIEWS));
 const card = MEASURE ? banner() : null;
-let phase: 'idle' | 'warmup' | 'measuring' | 'done' = 'idle';
-let windowStart = 0;
+let phase: 'idle' | 'warmup' | 'measuring' | 'paused' | 'done' = 'idle';
+let windowStart = 0, timer = 0, restarts = 0;
 const colour = (r: number) => (r < 4 ? `var(--series-${r + 1})` : 'var(--ink-2)');   // four validated colours, never cycled
 
 $('server-chip').textContent = SERVER.replace(/^wss?:\/\//, '');
@@ -209,10 +209,17 @@ if (MEASURE) {
     const wait = setInterval(() => {
         if (phase !== 'idle' || previewed().length < EXPECT) return;
         clearInterval(wait);
-        phase = 'warmup';
-        card!.countdown('暖機', MEASURE.warmup);
-        setTimeout(startMeasuring, MEASURE.warmup * 1000);
+        startWarmup();
     }, 250);
+    guardVisibility(() => phase === 'warmup' || phase === 'measuring',
+        () => { clearTimeout(timer); phase = 'paused'; restarts++; card!.say(INTERRUPTED_TEXT, 'var(--warning)'); },
+        () => startWarmup());
+}
+
+function startWarmup() {
+    phase = 'warmup';
+    card!.countdown('暖機', MEASURE!.warmup);
+    timer = window.setTimeout(startMeasuring, MEASURE!.warmup * 1000);
 }
 
 function startMeasuring() {
@@ -220,7 +227,7 @@ function startMeasuring() {
     windowStart = Date.now() / 1000;
     phase = 'measuring';
     card!.countdown(`量測中（條件 ${MEASURE!.arm}，第 ${MEASURE!.run} 次）`, MEASURE!.seconds);
-    setTimeout(finish, MEASURE!.seconds * 1000);
+    timer = window.setTimeout(finish, MEASURE!.seconds * 1000);
 }
 
 async function finish() {
@@ -231,7 +238,7 @@ async function finish() {
     try {
         await report(MEASURE!, {
             page: 'monitor', arm: MEASURE!.arm, run: MEASURE!.run, start: windowStart, end,
-            users: users.size, rejected, env: await environment(), views,
+            users: users.size, rejected, restarts, env: await environment(), views,
         });
         card!.say('完成 ✓ 數字已送出，可以關掉這個分頁', 'var(--good)');
     } catch (err) {
