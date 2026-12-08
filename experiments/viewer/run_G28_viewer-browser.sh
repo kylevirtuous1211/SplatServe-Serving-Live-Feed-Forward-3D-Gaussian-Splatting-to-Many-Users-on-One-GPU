@@ -77,7 +77,7 @@ console.log(JSON.stringify({ date, commit, dirty: dirty !== "", gpu, refreshHz: 
   "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)" "$refresh" "$(node --version)" > "$OUT/meta.json"
 
 # ---- servers ----
-(cd viewer && exec npx vite --port "$DEV_PORT" --strictPort --logLevel warn) > "$OUT/vite.log" 2>&1 &
+(cd viewer && exec node node_modules/vite/bin/vite.js --port "$DEV_PORT" --strictPort --logLevel warn) > "$OUT/vite.log" 2>&1 &
 VITE=$!
 FAKE=
 trap 'kill $VITE $FAKE 2>/dev/null' EXIT
