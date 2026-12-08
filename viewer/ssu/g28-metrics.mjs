@@ -5,46 +5,19 @@
 // fake server reported on /control), writes metrics.json and prints the tables LOG.md quotes.
 import fs from 'node:fs';
 import path from 'node:path';
+import { pct, mean, r1, displays, viewSummary, validView as validViewLib, eventsIn } from './metrics-lib.mjs';
 
 const OUT = process.argv[2] ?? 'outputs/viewer/G28';
 const read = (f) => JSON.parse(fs.readFileSync(path.join(OUT, f), 'utf8'));
 const meta = read('meta.json');
 
-const pct = (xs, p) => {
-    if (!xs.length) return NaN;
-    const s = [...xs].sort((a, b) => a - b);
-    return s[Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1))];   // nearest rank
-};
-const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
-const r1 = (v) => Math.round(v * 10) / 10;
-
-// Refresh intervals of the displays (ms); P2 and P3 compare against them.
-const intervals = (meta.refreshHz ?? []).filter((hz) => hz > 0).map((hz) => 1000 / hz);
-const nearest = (ms) => intervals.reduce((best, iv) => (Math.abs(iv - ms) < Math.abs(best - ms) ? iv : best), intervals[0] ?? NaN);
-
-function viewSummary(v) {
-    return {
-        applies: v.applyGpuDoneMs.length,
-        applyGpuP50: r1(pct(v.applyGpuDoneMs, 50)), applyGpuP95: r1(pct(v.applyGpuDoneMs, 95)),
-        applyCpuP50: r1(pct(v.applyCpuMs, 50)),
-        frames: v.frameMs.length,
-        frameP50: r1(pct(v.frameMs, 50)), frameP99: r1(pct(v.frameMs, 99)),
-        fps: r1(1000 / mean(v.frameMs)),
-    };
-}
+const { intervals, minHz, nearest } = displays(meta);
+const PERIOD = 1;   // s, the fake server's --period in both arms
+const validView = (v, seconds) => validViewLib(v, seconds, minHz, PERIOD);
 
 function events(arm, start, end) {
-    const file = path.join(OUT, arm, 'events.jsonl');
-    if (!fs.existsSync(file)) return [];
-    return fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
-        .filter((e) => e.t >= start && e.t <= end);
+    return eventsIn([path.join(OUT, arm, 'events.jsonl')], start, end);
 }
-
-// Validity (G28 amendment, 2026-12-08): a view whose page was not drawing the whole window measured the browser's
-// power saving. Each view needs >= 90% of the frames the slowest display would show and >= 90% of the updates sent.
-const PERIOD = 1;   // s, the fake server's --period in both arms
-const minHz = Math.min(...(meta.refreshHz ?? []).filter((hz) => hz > 0));
-const validView = (v, seconds) => v.frames >= 0.9 * seconds * minHz && v.applies >= 0.9 * seconds / PERIOD;
 
 const runs = fs.readdirSync(path.join(OUT, 'metrics')).filter((f) => /^[AB]-run\d+\.json$/.test(f)).sort();
 const result = { meta, refreshIntervalsMs: intervals.map(r1), runs: {}, predictions: {} };
