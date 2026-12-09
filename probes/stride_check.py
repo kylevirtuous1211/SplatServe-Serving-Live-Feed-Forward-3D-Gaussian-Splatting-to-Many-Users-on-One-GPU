@@ -14,6 +14,8 @@ Simulated cases:
   4. Rank breaks no tie: G32's tiers (18 users at 1 Hz on a batch-1 server of 15.7 updates/s, 6 at weight 4) give
      each weight class the same served count and mean wait (within 2% and 5%) whether the weight-4 users are ranks 0-5 or 12-17.
   5. --weights takes only numbers in [0.1, 100]: inf, nan, 0, 200 and a non-number are refused.
+  6. bench/live_server.py's /user?weight=w counts only when allowed (--allow-weight), is clamped to [0.1, 100], and
+     is refused unless finite.
 """
 import contextlib, io, json, sys
 from pathlib import Path
@@ -94,6 +96,18 @@ def check_weights_flag():
     print("--weights refuses inf, nan, 0, 200 and x")
 
 
+def check_live_weight():
+    import live_server
+    assert live_server.weight_of({"weight": ["inf"]}, False) == 1.0 and live_server.weight_of({}, True) == 1.0
+    for text, want in (("4", 4.0), ("0", 0.1), ("-3", 0.1), ("1e9", 100.0)):
+        assert live_server.weight_of({"weight": [text]}, True) == want, (text, want)
+    for bad in ("inf", "-inf", "nan", "x"):
+        with contextlib.suppress(ValueError):
+            live_server.weight_of({"weight": [bad]}, True)
+            raise AssertionError(f"live weight {bad} accepted")
+    print("live /user?weight: ignored unless allowed, clamped to [0.1, 100], inf, nan and x refused")
+
+
 def check_run(run):
     """Served counts against the weighted max-min fair shares of the run's own total: returns the worst ratio."""
     users = json.loads((run / "summary.json").read_text())["users"]
@@ -124,4 +138,5 @@ if __name__ == "__main__":
         check_simulated()
         check_ties()
         check_weights_flag()
+        check_live_weight()
         print("STRIDE_OK")

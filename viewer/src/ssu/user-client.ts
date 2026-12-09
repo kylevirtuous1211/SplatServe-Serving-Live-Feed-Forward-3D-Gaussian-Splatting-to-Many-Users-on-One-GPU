@@ -9,7 +9,7 @@
 //
 // URL parameters: server=ws://localhost:8765 (the fake server, ssu/fake-server.mjs, or the real one),
 // source=camera|pattern, connect=1 to connect on load, measure=<s> for G28's measurement (measure.ts),
-// weight=<n> for the live server's weighted sharing (#28).
+// weight=<n> for the live server's weighted sharing (#28, with --policy wfq --allow-weight).
 import { sparkline, HISTORY } from './sparkline';
 import type { SsuStats } from './ssu-apply';
 import { measureConfig, environment, clearStats, snapshotStats, banner, report, guardVisibility, INTERRUPTED_TEXT, viewerQuery } from './measure';
@@ -131,7 +131,7 @@ const CLOSE_TEXT: Record<number, string> = { 1000: '已結束', 1011: 'server �
 function connect() {
     if (ws) return;
     setConn('連線中', 'wait');
-    // weight=<n> is passed to the server (#28: with --policy wfq this user gets n shares of the GPU, G32)
+    // weight=<n> is passed to the server (#28: with --policy wfq --allow-weight this user gets n shares of the GPU, G32)
     const weight = params.get('weight');
     ws = new WebSocket(`${SERVER}/user${weight ? `?weight=${encodeURIComponent(weight)}` : ''}`);
     ws.binaryType = 'arraybuffer';
