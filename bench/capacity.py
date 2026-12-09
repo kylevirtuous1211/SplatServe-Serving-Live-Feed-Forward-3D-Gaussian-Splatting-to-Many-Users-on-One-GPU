@@ -743,7 +743,7 @@ def serve_elastic(args):
                     emit(who, event="admitted" if accepted else "rejected", join=join[who], load=load)
                 elif who in admitted:
                     admitted.discard(who)  # no release from now on; what was served stays served
-                    drop(who, leave[who], at_leave=True)
+                    drop(who, leave[who] - 1e-9, at_leave=True)  # a release summed up to the leave is not before it
                     config.pop(who, None)
                     phases.pop(who, None)
                     accepted, plan, load = allocator.elastic(cells, floors, admitted, None, upgrade=args.upgrade)
@@ -753,7 +753,7 @@ def serve_elastic(args):
                 for rank, key in sorted(plan.items()):
                     if config.get(rank) != key:
                         if rank in config:  # a change, not the newcomer's first configuration
-                            drop(rank, min(now + 1e-9, leave[rank]), at_change=True)
+                            drop(rank, min(now + 1e-9, leave[rank] - 1e-9), at_change=True)
                         config[rank], not_before[rank] = key, now
                         if args.phase:
                             phases.pop(rank, None)
