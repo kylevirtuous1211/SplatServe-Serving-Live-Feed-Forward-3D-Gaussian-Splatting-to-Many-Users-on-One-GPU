@@ -1237,6 +1237,103 @@ python3 -c 'import json; m=json.load(open("outputs/reproduce/G18/metrics.json"))
 
 ---
 
+## G19 - Past capacity, admission control keeps every admitted user within the SLO at up to 24 offered users (12-14 admitted, worst p95 0.07-0.42 s), latest-wins bounds the latency at about 1.05 s by dropping up to 37% of keyframes, and FIFO's p95 grows to 22.7 s
+
+**Question.**
+Issue #4. Past capacity, G16's server (FIFO, OptD) queues without bound (p95 3.6-8.5 s at N = 16 and 17).
+Do admission control and latest-wins keep the users the server serves within the SLO, and what do they cost in rejected users, dropped keyframes and freshness?
+Registered in plan mode, approved 2026-11-29.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (4bab1a8), as approved in plan mode; the header lists what was known when it was written (G16; a queueing simulation of the four arms, not a result) and the policy check and dry run that came before it.
+- `bench/capacity.py` `serve()` gains two switches (4bab1a8); with neither it is G16's loop:
+  - `--admission`: a user joins at its first release and is admitted only if (admitted + 1) / period <= `--admission-margin` (0.89, G16's capacity boundary) x the throughput the server measures (the median warm-up update, then an EWMA of each update's service); a rejected user stays out for the run.
+  - `--latest-wins`: a served user gets its newest released keyframe; the older unserved ones are dropped, and the update pairs the newest with the last served keyframe. Keyframes still waiting when the schedule ends are dropped too, so every keyframe is served or dropped once.
+- `summarise()`: a dropped keyframe counts as handled (served + dropped >= expected); a rejected user has no SLO; new per-user fields `rejected`, `dropped`, `age_mean`, `age_p95` (freshness: the age of the newest keyframe whose update has finished, sampled every 0.05 s from 5 s after the user's first release to the end of its schedule).
+- Four arms, all G16's OptD server (`--batch 1 --cache --bf16 --nosync --no-checkpointing --graphs --depth-bf16`, compile off): `fifo` (no switch, the matched control), `admission`, `latest` (`--latest-wins`), `both`.
+- Bug checks, exit 3 on failure: `probes/serve_policy_check.py` (no GPU: `serve()` with a fake 1/15.7 s update for 20 users, every arm; each keyframe served or dropped once, latest-wins serves the newest, the clip advances one frame per keyframe, the admitted users are the first k ranks with k the rule's); every timed run's ready lines carry its arm's switches. The runner refuses to start with locked clocks; G16 ran at the card's default clocks.
+- Step 0: N = batch = 1 back to back (`--period 0 --max-updates 20 --warmup 3`), 2 repeats.
+- Step 1: G16's 1 Hz protocol (period 1 s, phases evenly staggered, 60 s, 3 warm-ups; SLO p95 <= 1.0 s), N in 14 16 18 20 22 24, the four arms interleaved per N and repeat, 2 repeats, every point run (no stopping rule: the question is the overloaded regime). The unit is the run (n = 2 per point); numbers are per repeat.
+- Deviations from the registration, both before or outside any timed number:
+  - 0fe4821: the clock guard read one idle sample, which nvidia-smi's own query lifts (240-1830 MHz at idle), and stopped the first start before any run; it now takes the lowest of 10 samples.
+  - 736aed5: the new keyframe index divided by the period, so the two step-0 runs (`--period 0`) crashed with no update. The fix touches only `--period 0` (and makes the two switches require a period); it was swapped in atomically while the sweep ran, which uses period 1 and so runs the same code before and after. The crashed step-0 runs are in `_redo/`; step 0 was rerun after the sweep.
+- Run 2026-11-29 10:57:38-12:32:23Z on the RTX 6000 Ada, driver 595.91.07, default clocks (idle 240 MHz, max 3105 MHz), image `streamsplat:5d686e9` rebuilt from `docker/streamsplat/Dockerfile` (154 packages, as G17's); 50 runs, the first sweep run at 0fe4821, the rest at 736aed5; `foreign_procs` is empty in every run, none redone or aborted. The runs' `meta.json` record 8bfe781 and 3ad2282, the same trees as 0fe4821 and 736aed5 before the commits were re-authored for the push.
+
+**Command.**
+```
+bash experiments/capacity/run_G19_admission-latest-wins.sh           # policy check, step 0, sweep; resumable
+bash experiments/capacity/run_G19_admission-latest-wins.sh metrics   # re-derives outputs/capacity/G19/metrics.json and prints the table below
+```
+
+**Result.**
+The policy check passed (20 users at 15.7 updates/s: `fifo` handled 189 of 240 keyframes, `admission` admitted 13, `latest` dropped 60 of 240); every run's ready lines carried its arm's switches.
+
+Step 0: 15.75 and 15.47 updates/s (service p50 62.3 and 61.7 ms, depth 28.2 and 27.2 ms), mean 15.61, 0.6% below G16's 15.71.
+
+The sweep, per repeat (r1, r2); p95 and age over the served (admitted) users:
+
+| N | arm | pass | admitted / rejected | worst p95 (s) | dropped share | mean age (s) | updates/s |
+|---|---|---|---|---|---|---|---|
+| 14 | `fifo` | 2/2 | 14, 14 / 0, 0 | 0.073, 0.076 | 0 | 0.57, 0.57 | 14.0, 14.0 |
+| | `admission` | 2/2 | 14, 13 / 0, 1 | 0.076, 0.072 | 0 | 0.57, 0.57 | 14.0, 13.0 |
+| | `latest` | 2/2 | 14, 14 / 0, 0 | 0.074, 0.073 | 0 | 0.57, 0.57 | 14.0, 14.0 |
+| | `both` | 2/2 | 13, 14 / 1, 0 | 0.073, 0.079 | 0 | 0.57, 0.58 | 13.0, 14.0 |
+| 16 | `fifo` | 0/2 | 16, 16 / 0, 0 | 3.42, 4.22 | 0 | 2.30, 2.82 | 15.1, 14.9 |
+| | `admission` | 2/2 | 13, 14 / 3, 2 | 0.129, 0.141 | 0 | 0.58, 0.59 | 13.0, 14.0 |
+| | `latest` | 0/2 | 16, 16 / 0, 0 | 1.044, 1.027 | 0.050, 0.050 | 1.07, 1.10 | 15.0, 15.1 |
+| | `both` | 2/2 | 13, 13 / 3, 3 | 0.139, 0.166 | 0 | 0.59, 0.59 | 13.0, 13.0 |
+| 18 | `fifo` | 0/2 | 18, 18 / 0, 0 | 10.07, 9.82 | 0 | 6.07, 5.86 | 14.9, 15.0 |
+| | `admission` | 2/2 | 13, 12 / 5, 6 | 0.213, 0.217 | 0 | 0.62, 0.62 | 13.0, 12.0 |
+| | `latest` | 0/2 | 18, 18 / 0, 0 | 1.051, 1.054 | 0.154, 0.158 | 1.18, 1.18 | 15.0, 15.0 |
+| | `both` | 2/2 | 14, 13 / 4, 5 | 0.232, 0.230 | 0 | 0.63, 0.62 | 14.0, 13.0 |
+| 20 | `fifo` | 0/2 | 20, 20 / 0, 0 | 15.00, 14.84 | 0 | 8.77, 8.73 | 14.9, 15.0 |
+| | `admission` | 2/2 | 14, 14 / 6, 6 | 0.295, 0.324 | 0 | 0.67, 0.68 | 14.0, 14.0 |
+| | `latest` | 0/2 | 20, 20 / 0, 0 | 1.055, 1.055 | 0.250, 0.237 | 1.24, 1.23 | 14.8, 15.0 |
+| | `both` | 2/2 | 14, 13 / 6, 7 | 0.316, 0.289 | 0 | 0.67, 0.66 | 14.0, 13.0 |
+| 22 | `fifo` | 0/2 | 22, 22 / 0, 0 | 19.06, 19.05 | 0 | 11.08, 11.10 | 14.8, 14.9 |
+| | `admission` | 2/2 | 13, 13 / 9, 9 | 0.328, 0.316 | 0 | 0.68, 0.68 | 13.0, 13.0 |
+| | `latest` | 0/2 | 22, 22 / 0, 0 | 1.049, 1.051 | 0.317, 0.305 | 1.31, 1.30 | 14.9, 15.1 |
+| | `both` | 2/2 | 13, 13 / 9, 9 | 0.364, 0.321 | 0 | 0.69, 0.68 | 13.0, 13.0 |
+| 24 | `fifo` | 0/2 | 24, 24 / 0, 0 | 22.72, 22.14 | 0 | 13.04, 12.74 | 14.9, 15.0 |
+| | `admission` | 2/2 | 13, 14 / 11, 10 | 0.381, 0.416 | 0 | 0.71, 0.72 | 13.0, 14.0 |
+| | `latest` | 0/2 | 24, 24 / 0, 0 | 1.061, 1.061 | 0.367, 0.367 | 1.37, 1.37 | 15.0, 14.9 |
+| | `both` | 2/2 | 13, 13 / 11, 11 | 0.410, 0.380 | 0 | 0.71, 0.70 | 13.0, 13.0 |
+
+- **FIFO** reproduces G16 at N = 14 (p95 0.073-0.076 s) and N = 16 (3.4-4.2 s against G16's 3.6-4.5 s); past capacity the worst p95 grows about 2.3 s per added user, to 22.7 s at N = 24, and each user gets 37-38 of 60 updates.
+- **Admission** admits 12-14 users at every N; every admitted user meets the SLO at every N.
+  The throughput the server measured at the first join was 14.3-16.2 updates/s, which the 0.89 rule turns into 12-14 users; at N = 14, where G16 and `fifo` serve 14, it rejected one user in 2 of 4 runs (`admission` r2, `both` r1).
+  The worst admitted p95 rises with N, 0.07 s at N = 14 to 0.38-0.42 s at N = 24, although the admitted count does not: the admitted users are the first ranks, whose phases crowd into the first 13/N of each second.
+  The GPU then runs 12-14 updates/s against FIFO's 14.8-15.1.
+- **Latest-wins** admits everyone and keeps the server at FIFO's 14.8-15.1 updates/s; it drops 5% of keyframes at N = 16 and 37% at N = 24.
+  The worst p95 over served keyframes is 1.027-1.061 s at every N >= 16, flat in N (+0.03 s from 16 to 24): a served keyframe is at most about one period old plus one update. So it misses the 1 s SLO by 3-6% at every overloaded N while FIFO misses it by 3-23x.
+- **Both** behaves as admission: no keyframe was dropped in any run, and its worst p95 is within 0.03 s of admission's at every N (mean of the 2 repeats).
+- **Freshness** at N = 24 (mean age of the newest finished keyframe): `fifo` 12.7-13.0 s, `latest` 1.37 s, `admission` 0.71-0.72 s, `both` 0.70-0.71 s; at N = 14 every arm 0.57 s, which 1 Hz keyframes bound from below at about 0.5 s.
+- **Memory**: whole-GPU memory is the same in every arm at equal N (4,854 MiB at N = 14, 5,100 MiB at N = 24).
+- Service p50 under load, at N = 14 and 24: 62.0-65.2 ms in every arm (`fifo` 62.0-63.9 ms at N = 14, 65.0-65.2 at N = 24).
+
+**Null.**
+The matched control `fifo`, G16's loop on the same code and image, interleaved with the other arms at every N and repeat; it reproduces G16 (15.61 against 15.71 updates/s back to back; N = 14 passes, N = 16 at p95 3.4-4.2 s against 3.6-4.5 s).
+
+**Against the predictions registered in the runner header.**
+- P1 step 0 15.0-16.5 updates/s: **holds** (15.75, 15.47).
+- P2 `fifo` passes N = 14 twice and fails every N >= 16, p95 2-7 s at 16 and 18-26 s at 24, refuted if it passes any N >= 16: **holds** (3.42, 4.22; 22.72, 22.14).
+- P3 `admission` admits 12-14 at every N, every admitted user meets the SLO, worst p95 0.06-0.2 s at N = 14-16 and 0.25-0.5 s at 24, refuted if an admitted user misses the SLO or admitted is outside 11-15: **holds** (12-14; all pass; 0.072-0.141 s; 0.381, 0.416 s).
+- P4 `latest` admits all, drops 2-12% at N = 16 and 30-42% at 24, worst p95 0.95-1.15 s at every N >= 16, refuted if p95 > 2 s or it rises > 0.3 s from 16 to 24: **holds** (5.0%; 36.7%; 1.027-1.061 s; +0.03 s).
+- P5 `both` as `admission`, dropped <= 1%, worst p95 within 0.1 s, refuted if dropped > 5%: **holds** (0%; within 0.03 s).
+- P6 mean age at N = 24: `fifo` 9-15 s, `latest` 1.0-1.6 s, `admission` and `both` 0.55-0.85 s, refuted if `latest` > 2 s: **holds** (12.7-13.0, 1.37, 0.70-0.72).
+- P7 whole-GPU memory at equal N within 0.3 GB across arms: **holds** (equal).
+
+**Cost.**
+95 min wall clock (10:57-12:32Z): the policy check about 1.5 min, the sweep about 92 min, step 0 rerun 2 min; 50 timed runs kept, 2 crashed step-0 runs set aside; the lab's own GPU, no charge.
+
+**What it overturns.**
+No earlier entry is refuted.
+The capacity rule of the report (0.89 x the back-to-back rate) works as an online admission rule, but with its margin and the run-to-run spread of the measured rate it admits 12-14 users, so it sometimes rejects the 14th user G16 serves.
+With 1 Hz keyframes, latest-wins alone cannot meet a 1 s p95: its served latency settles at one period plus one update.
+`both` is the configuration carried forward: in this protocol latest-wins never fires once admission holds the load, so it costs nothing here; whether it helps under bursts is #5's question.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
