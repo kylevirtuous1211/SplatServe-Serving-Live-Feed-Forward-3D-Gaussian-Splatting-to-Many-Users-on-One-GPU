@@ -671,14 +671,15 @@ def serve_elastic(args):
     leaves, --lifetime s after joining (0: at go + --duration). At each join bench/allocator.py elastic() admits or
     rejects the newcomer (every admitted user at its floor configuration must fit 0.89 GPU s per s), and at each join
     and leave, unless --no-upgrade, spends the rest of the budget raising configurations; a user whose configuration
-    changes keeps its last release and takes the new period from it, but no earlier than the change, for every
-    release from then on.
+    changes drops its releases already due under the old one, keeps its last release (served or dropped) and takes
+    the new period from it, but no earlier than the change, for every release from then on.
     --join-jitter J (G29): user r joins at go + r * --join-every + U(0, J), seeded by --join-seed.
     --phase (G29): releases fall on the frame grid (go + m / 24 s); a newcomer, or a user whose configuration changes,
     takes its next release in the coming period at the frame bench/allocator.py place() picks, where the other users'
     releases are fewest, and keeps that phase until its configuration changes again.
     Logs: admitted/rejected/left, config (gap, period, quality, load; with --phase the next release) at every change,
-    update as serve's, drop for each release still waiting when its user leaves. Batch 1."""
+    update as serve's, drop for each release still waiting when its user leaves (at_leave) or its configuration
+    changes (at_change). Batch 1."""
     import torch
     import allocator
     cells = {(cell["model"], cell["gap"]): cell for cell in json.loads(Path(args.elastic).read_text())}
@@ -724,6 +725,12 @@ def serve_elastic(args):
                 return t0 + max(round((following - t0) * allocator.FPS), frame_of(not_before[rank])) / allocator.FPS
             return max(not_before[rank], following)
 
+        def drop(rank, until, **why):  # log each release before until that was never served, and move past it
+            while next_release[rank] < until:
+                emit(rank, event="drop", j=count[rank], release=next_release[rank], **why)
+                last_release[rank], count[rank] = next_release[rank], count[rank] + 1
+                next_release[rank] = after(rank, next_release[rank])
+
         while True:
             now = time.time()
             while events and events[0][0] <= now:
@@ -736,9 +743,7 @@ def serve_elastic(args):
                     emit(who, event="admitted" if accepted else "rejected", join=join[who], load=load)
                 elif who in admitted:
                     admitted.discard(who)  # no release from now on; what was served stays served
-                    while next_release[who] < leave[who]:  # released before the leave and never served
-                        emit(who, event="drop", j=count[who], release=next_release[who], at_leave=True)
-                        next_release[who], count[who] = after(who, next_release[who]), count[who] + 1
+                    drop(who, leave[who], at_leave=True)
                     config.pop(who, None)
                     phases.pop(who, None)
                     accepted, plan, load = allocator.elastic(cells, floors, admitted, None, upgrade=args.upgrade)
@@ -747,6 +752,8 @@ def serve_elastic(args):
                     continue
                 for rank, key in sorted(plan.items()):
                     if config.get(rank) != key:
+                        if rank in config:  # a change, not the newcomer's first configuration
+                            drop(rank, min(now + 1e-9, leave[rank]), at_change=True)
                         config[rank], not_before[rank] = key, now
                         if args.phase:
                             phases.pop(rank, None)
