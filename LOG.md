@@ -1299,6 +1299,72 @@ Nothing; it is the first measurement of the browser side.
 
 ---
 
+## G33 - Evaluating StreamSplat's Gaussians on the GPU cuts the browser's CPU time per update from 8-9 ms to 0.5 ms, and evaluating them every frame to replay the motion costs 0.26 ms of GPU per frame
+
+**Question.**
+Issue #8, items 1 and 3. G28 found that applying one update in the browser takes 9-10 ms, 8-9 ms of it JavaScript evaluating 73,728 Gaussians on the CPU, and that the picture changes once per update.
+Does evaluating on the GPU remove that CPU time, and can the GPU afford evaluating every frame so that the motion between two keyframes plays out (replay) instead of the picture jumping?
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (4f97cb0), approved in plan mode on 2026-12-08; amended on 2026-12-09 (963bbbf, plan mode) so that no person has to open the pages. Predictions, arms, order and validity unchanged by the amendment.
+- GPU path (`ssu_gpu=1`): the CPU reads the SSU1 header and copies the raw payload (q8, 2.07 MB) to the GPU; `viewer/src/ssu/ssu-eval.wgsl` dequantises it and applies `evaluateAt`'s formulas, writing the renderer's own buffers. Replay (`ssu_interp=replay`): the evaluation runs every frame through `GaussianRenderer.pre_frame` at t = (now - arrival) / 1 s, clamped to 1. CPU path: G28's.
+- Fake server, recordings and machine as in G28 (RTX 3060, Chrome 158, Windows 11, one display at 59 Hz). Every arm with GPU timestamps (`gpu_timing=1`): per frame, the renderer's cull, preprocess, sort and render passes, and the evaluation pass when it ran.
+- Arms, in this order and then again, 60 s after a 5 s warm-up: A-cpu, A-gpu, A-replay (one user, test pattern, `--capacity 1`), B-cpu, B-gpu (monitor with four views, `--sim-users 4`).
+- Differences from G28's procedure (the amendment): the runner opened a new Chrome window (own temporary profile, maximised, no remote debugging) on `viewer/bench.html`, which ran the ten pages one after another, with `--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling`, so a covered window keeps drawing. All ten runs share these flags; G28 ran with default flags and a person opening the pages.
+- Validity as in G28, plus: an arm A run needs >= 90% of its results shown in its own server's log. Bug check: in every GPU view, the first update evaluated on the GPU against `evaluateAt` on the CPU, the error normalised by each output component's largest magnitude, <= 1e-5.
+- Before the runs: an attempt on 2026-12-08 waited 2 h for a person and measured nothing (removed); a smoke test of the automatic path with 5 s windows on 2026-12-09 (scratch outputs, numbers seen, not results, predictions unchanged).
+- Runs: 2026-12-09 03:51:31-04:02:44Z at 963bbbf, no window thrown away.
+
+**Command.**
+```
+bash experiments/viewer/run_G33_gpu-eval.sh           # opens Chrome on bench.html, runs the ten pages, prints the tables
+bash experiments/viewer/run_G33_gpu-eval.sh metrics   # re-derives outputs/viewer/G33/metrics.json
+```
+
+**Result.**
+Every view of every run is valid (59-60 updates, 60 fps); bug check: worst normalised error 2.6e-7.
+
+| Arm | Views | CPU time per update p50 (ms) | Apply until GPU done p50 / p95 (ms) | Frame interval p50 / p99 (ms) | GPU per frame p50 / p99 (ms) | Evaluation pass p50 (ms) |
+|---|---|---|---|---|---|---|
+| A-cpu | 1 | 8.1-8.2 | 8.5-8.7 / 10.1-13.7 | 16.7 / 16.7 | 3.15-3.21 / 5.57-6.68 | - |
+| A-gpu | 1 | 0.53 | 3.8-4.0 / 7.4-8.2 | 16.7 / 16.7 | 3.15 / 4.98-5.51 | - |
+| A-replay | 1 | 0.52 | 3.8-4.0 / 7.5-9.0 | 16.7 / 16.7 | 3.41-3.47 / 5.18-5.64 | 0.26 |
+| B-cpu | 4 | 8.2-9.3 | 8.8-9.9 / 14.3-35.9 | 16.7 / 16.7 | 3.01-3.74 / 3.54-4.52 | - |
+| B-gpu | 4 | 0.51-0.55 | 3.6-4.1 / 6.5-7.8 | 16.7 / 16.7 | 3.08-3.74 / 3.54-4.26 | - |
+
+| Arm A | End to end p50 / p95 (ms) | Server p50 (ms) | Browser part p50 / p95 (ms) |
+|---|---|---|---|
+| A-cpu runs 1, 2 | 122 / 124, 106 / 123 | 63, 64 | 51 / 62, 44 / 53 |
+| A-gpu runs 1, 2 | 106 / 122, 105 / 108 | 66, 65 | 42 / 58, 40 / 49 |
+| A-replay runs 1, 2 | 106 / 109, 105 / 121 | 66, 65 | 40 / 48, 40 / 59 |
+
+- The CPU time per update falls from 8-9 ms to 0.5 ms (header and one 2 MB copy); the time until the GPU has the evaluated Gaussians falls from 8.5-9.9 ms to 3.6-4.1 ms.
+- With four views in one page the CPU path's tail grows (p95 14-36 ms), the GPU path's does not (p95 6.5-7.8 ms). Probably the four same-origin iframes share one renderer process, so their evaluations queue on one main thread; not measured directly.
+- Evaluating every frame (replay) adds about 0.26-0.3 ms of GPU per frame; the whole frame stays near 3.4 ms of the 16.9 ms a frame lasts; sorting (1.1-2.4 ms) and drawing (0.6-2.0 ms) remain the largest stages.
+- Pooled over both runs, the browser part of end to end is 5 ms lower with the GPU path (P3).
+- Not judged, as registered: replay shows the newer keyframe one period later by design; the end to end above is to the update's first drawn frame (t = 0), not to the newer keyframe at t = 1. During replay the middle frames look blurred: StreamSplat fades the older keyframe's Gaussians out and the newer one's in, and at 1 keyframe per second its novel frames score 17.7 dB (G24) against about 37 dB at keyframes.
+- #8 item 3 (no hitch on an update): with the CPU work gone an update costs one 2 MB `writeBuffer`; WebGPU orders it between two submits, so no frame mixes old and new data and no second buffer is needed. Every arm kept 60 fps at p99.
+
+**Against the predictions registered in the runner header.**
+- P1 A-gpu and B-gpu CPU time per update p50 <= 1 ms: **holds** (0.51-0.55 ms).
+- P2 the evaluation pass p50 <= 0.3 ms: **holds** (0.26 ms).
+- P3 browser part p50, A-cpu minus A-gpu, 3-10 ms: **holds** (5 ms).
+- P4 frame interval p99 <= 2x the refresh interval in every arm: **holds** (16.7 ms).
+- P5 A-replay GPU per frame p99 <= 8 ms: **holds** (5.18-5.64 ms).
+
+**Cost.**
+About 11 minutes of an unattended Chrome window, plus the 5 s smoke test; no GPU server.
+
+**What it does not show.**
+- A weaker device: on this desktop the CPU path was already fast enough for 60 fps; the gain matters where JavaScript is slower (laptops, phones), which was not measured.
+- Exact sub-millisecond GPU times: Chrome may coarsen WebGPU timestamps without its developer flag, so 0.26 ms is approximate.
+- The real server, network and camera, as in G28.
+
+**What it overturns.**
+Nothing. It extends G28: the CPU part G28 measured is now optional.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
