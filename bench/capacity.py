@@ -484,6 +484,33 @@ def order_pending(pending, release, policy, last_served, n):
     return sorted(pending, key=release)
 
 
+class Stride:
+    """G32's --policy wfq: weighted fair sharing by stride scheduling (Waldspurger and Weihl 1995; Linux CFS's
+    vruntime is the same idea). Each user has a pass; a step takes the released user with the lowest pass, and
+    serving a user advances its pass by 1 / weight, so backlogged users are served in proportion to their weights.
+    A user whose updates were all served and who releases again starts from the pass of the last update served,
+    so being idle earns no credit for a later burst."""
+
+    def __init__(self, weights):
+        self.weights, self.passes, self.virtual, self.waiting = weights, [0.0] * len(weights), 0.0, set()
+
+    def order(self, released):
+        for rank in released:
+            if rank not in self.waiting:
+                self.passes[rank] = max(self.passes[rank], self.virtual)
+        self.waiting = set(released)
+        return sorted(released, key=lambda rank: (self.passes[rank], rank))
+
+    def served(self, rank):
+        self.virtual = self.passes[rank]
+        self.passes[rank] += 1 / self.weights[rank]
+
+
+def user_weights(args):
+    """--weights as a list of floats, one per user; every user 1 without it."""
+    return [float(weight) for weight in args.weights.split(",")] if getattr(args, "weights", "") else [1.0] * args.n
+
+
 def serve(args):
     """One process, --n users: the release schedule, termination and log lines of user, for every user at once.
     G19 adds two switches; with neither, the loop is G16's.
@@ -528,7 +555,7 @@ def serve(args):
                  depth_bf16=getattr(args, "depth_bf16", False),  # what the server itself received
                  admission=admission, latest_wins=latest_wins, stream=stream,
                  pinned_inputs=getattr(args, "pinned_inputs", False), depth_model=user_plan(args)[rank][0],
-                 upload=getattr(args, "upload", "orig"), policy=policy,
+                 upload=getattr(args, "upload", "orig"), policy=policy, weight=user_weights(args)[rank],
                  period=user_plan(args)[rank][1], servers=servers, server_index=index,
                  split=getattr(args, "split", "mod"), sm_share=os.environ.get("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"))
         Path(args.barrier, f"ready.{index}").touch()
@@ -545,6 +572,7 @@ def serve(args):
             last = [args.max_updates - 1 if value is None else min(value, args.max_updates - 1) for value in last]
 
         last_served = args.n - 1
+        stride = Stride(user_weights(args)) if policy == "wfq" else None
 
         def release(rank):
             return origin[rank] + done[rank] * periods[rank]
@@ -573,7 +601,7 @@ def serve(args):
                     active.discard(rank)
                     emit(rank, event="rejected", join=origin[rank], rate=rate, admitted=len(admitted))
             released = [rank for rank in active if release(rank) <= now]
-            pending = order_pending(released, release, policy, last_served, args.n)[:args.batch]
+            pending = (stride.order(released) if stride else order_pending(released, release, policy, last_served, args.n))[:args.batch]
             if not pending:
                 if active:
                     time.sleep(max(0.0, min(release(rank) for rank in active) - time.time()))
@@ -605,6 +633,8 @@ def serve(args):
                      peak_alloc=torch.cuda.max_memory_allocated(), reserved=torch.cuda.memory_reserved(), **fields,
                      **sent.get(rank, {}))
                 done[rank] += 1
+                if stride:
+                    stride.served(rank)
             last_served = pending[-1]
         if latest_wins:  # a keyframe still waiting when its user's schedule ends is dropped, not left uncounted
             for rank in own:
@@ -901,7 +931,8 @@ def summarise(run, args, procs, t_go):
                 "servers": args.servers, "elastic": bool(args.elastic), "upgrade": args.upgrade,
                 "join_every": args.join_every, "lifetime": args.lifetime, "phase": args.phase,
                 "join_jitter": args.join_jitter, "join_seed": args.join_seed,
-                "policy": args.policy, "heavy_period": args.heavy_period, "split": args.split, "sm_share": args.sm_share} if args.batch else {}),
+                "policy": args.policy, "heavy_period": args.heavy_period, "split": args.split, "sm_share": args.sm_share,
+                "weights": args.weights} if args.batch else {}),
             "slo": args.slo, "expected": max(expected_of), "rejected": sum(entry["rejected"] for entry in users),
             **({"plan": [{"depth_model": name, "period": period} for name, period in plan]} if getattr(args, "plan", None) else {}),
             "all_meet_slo": all(entry["meets_slo"] for entry in users if not entry["rejected"]),
@@ -956,7 +987,8 @@ def sweep(args):
                     "--upgrade" if args.upgrade else "--no-upgrade", "--lifetime", args.lifetime,
                     "--phase" if args.phase else "--no-phase", "--join-jitter", args.join_jitter,
                     "--join-seed", args.join_seed] if args.elastic else []),
-                 "--policy", args.policy, "--heavy-period", args.heavy_period, "--split", args.split]
+                 "--policy", args.policy, "--heavy-period", args.heavy_period, "--split", args.split,
+                 *(["--weights", args.weights] if args.weights else [])]
     workers = args.servers if args.batch else args.n  # G26: --servers server processes, or a process per user
     containers = [f"capacity-{os.getpid()}-{rank}" for rank in range(workers)] if args.model == "streamsplat" else []
 
@@ -1093,10 +1125,12 @@ def main():
                         help="with --batch: this many server processes, server i serving users rank % servers == i (G26)")
     parser.add_argument("--server-index", type=int, default=0)
     parser.add_argument("--plan", help="with --batch 1 --cache: a JSON list, one {depth_model, period} per user (G25)")
-    parser.add_argument("--policy", choices=["fifo", "rr"], default="fifo",
+    parser.add_argument("--policy", choices=["fifo", "rr", "wfq"], default="fifo",
                         help="with --batch: which released updates a step takes first (G21)")
     parser.add_argument("--heavy-period", type=float, default=0.0,
                         help="with --batch: rank 0's seconds between updates, the others keep --period; 0 = same (G21)")
+    parser.add_argument("--weights", default="",
+                        help="with --policy wfq: comma list, one weight per user, like cgroup cpu.weight (G32)")
     parser.add_argument("--split", choices=["mod", "heavy"], default="mod",
                         help="with --servers 2: heavy = rank 0 (the --heavy-period user) alone on server 1 (G31)")
     parser.add_argument("--sm-share", default="",
@@ -1149,6 +1183,9 @@ def main():
     if args.sm_share and not (args.mps and args.batch and len(args.sm_share.split(",")) == args.servers
                               and all(share.isdigit() and 1 <= int(share) <= 100 for share in args.sm_share.split(","))):
         parser.error("--sm-share needs --mps, --batch and one percentage (1-100) per server")
+    if args.weights and not (args.policy == "wfq" and len(args.weights.split(",")) == args.n
+                             and all(float(weight) > 0 for weight in args.weights.split(","))):
+        parser.error("--weights needs --policy wfq and one positive weight per user")
     if args.heavy_period and args.plan:
         parser.error("--heavy-period does not work with --plan")
     if args.heavy_period and (args.admission or args.latest_wins):

@@ -2105,6 +2105,81 @@ r = 5 (demand 15, just below capacity): every arm passes (worst p95 0.12-0.13 s 
 
 ---
 
+## G32 - Serving backlogged users in proportion to their weights (stride scheduling, like cgroup's cpu.weight) gives every user 0.99-1.02 of its weighted share, and under 15% overload keeps 6 premium users at weight 4 within the SLO (worst p95 0.16-0.24 s) while 12 best-effort users absorb the overload; round-robin and FIFO leave all 18 users at about 8 s
+
+**Question.**
+Issue #5, weighted allocation.
+G21 and G31 isolated normal users from one heavy user by giving every user an equal share.
+Does a scheduler that serves backlogged users in proportion to their weights, as cgroup's `cpu.weight` does for CPU time, give each user its weighted share of the GPU? And can weights keep a premium class within the SLO when the server is overloaded?
+Registered in plan mode, approved 2026-12-05.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (fa7e306), as approved in plan mode.
+- `bench/capacity.py --policy wfq --weights` (8dee6ab): stride scheduling (`Stride`, Waldspurger and Weihl 1995; Linux CFS's vruntime is the same idea). The released user with the lowest pass goes next, and serving it advances its pass by 1 / weight. A user returning from idle starts at the pass of the last update served, so idling earns no credit.
+- Server: G22's (OptD with pinned frames, ViT-L depth, batch 1, 3 warm-ups, compile off), 60 s, SLO p95 <= 1 s with every expected update, phases evenly staggered.
+- `shares`: 12 users at 4 keyframes per second (demand 48 updates/s, about 3x the server), weights 1, 2 and 4 (4 users each). Arms `rr` (G21, the matched control) and `wfq`.
+- `tiers`: 18 users at 1 Hz (demand 18, about 15% over the server's 15.7): 6 premium at weight 4 and 12 best-effort at weight 1. Arms `fifo` (the server as it was), `rr` and `wfq`.
+- Arms interleaved per scenario and repeat, 2 repeats.
+- A user's share is its weighted max-min fair share of the run's own total served: users asking less than their weighted part get what they ask, and the rest is split by weight (`probes/stride_check.py check_run`).
+- Bug checks, exit 3 on failure, all passed:
+  - `probes/stride_check.py` simulated cases (STRIDE_OK): weighted counts within one service of the share; equal weights take turns; no burst after idling;
+  - `probes/scheduler_check.py`;
+  - every run's ready lines carry its arm's policy, period and weight;
+  - no crash or OOM;
+  - `rr` 0 round-robin violations.
+- Run 2026-12-05 12:11-12:29Z at fa7e306 (every `meta.json`, not dirty), default clocks; 10 runs, none redone, `foreign_procs` empty in all.
+
+**Command.**
+```
+bash experiments/isolation/run_G32_weights.sh           # resumable
+bash experiments/isolation/run_G32_weights.sh metrics   # re-derives outputs/isolation/G32/metrics.json
+```
+
+**Result.**
+
+`shares` (all 12 users backlogged; no user can meet the SLO at 3x overload):
+
+| arm | served / share (r1, r2) | served per user, weight 1 / 2 / 4 (/s) | served (/s) | J / update |
+|---|---|---|---|---|
+| `rr` | 1.000-1.000, 0.989-1.002 | 1.33 / 1.33 / 1.33; 1.30 / 1.30 / 1.29 | 16.00, 15.57 | 17.6, 17.9 |
+| `wfq` | **0.993-1.015, 0.989-1.019** | **0.57 / 1.12 / 2.23; 0.57 / 1.12 / 2.21** | 15.63, 15.57 | 18.0, 18.0 |
+
+`tiers` (6 premium at weight 4, 12 best-effort at weight 1):
+
+| arm | premium in SLO | premium worst p95 (s) | premium served (/s per user) | best-effort in SLO | best-effort p95 (s) | best-effort served (/s per user) | served (/s) |
+|---|---|---|---|---|---|---|---|
+| `fifo` | 0, 0 of 6 | 7.93, 8.03 | 0.87 | 0, 0 of 12 | 7.9-8.2 | 0.88 | 15.77, 15.73 |
+| `rr` | 0, 0 of 6 | 8.19, 8.08 | 0.87 | 0, 0 of 12 | 8.1-8.3 | 0.87-0.88 | 15.68, 15.72 |
+| `wfq` | **6, 6 of 6** | **0.21, 0.24** | 1.00 | 0, 0 of 12 | 11.7-12.7 | 0.81 | 15.73, 15.68 |
+
+- **The weights hold**: under `wfq` every user's served rate is 0.99-1.02 of its weighted share, and the classes run at 1 : 1.96 : 3.89-3.91.
+- **Weights turn an overload that every user shares into one that only the low class carries**:
+  - with equal shares (`fifo` or `rr`), 15% overload puts all 18 users at about 8 s p95;
+  - under `wfq` the premium users ask for less than their weighted part (1 of about 1.7 updates/s each: 15.7 x 4 / 36), so they are served in full at 0.16-0.24 s p95, and the 12 best-effort users split what is left (0.81 /s each, 12 s p95).
+- **Weighting costs no work**: total served is within 1.2% of `rr`'s, and energy per update is 17.6-18.2 J in every arm. With equal periods `fifo` shares as evenly as `rr` (Jain 0.9999).
+
+**Null.**
+`rr`: the same scenarios and server with equal turns (G21's policy), interleaved at every scenario and repeat. `fifo` in `tiers`: the server as it was.
+
+**Against the predictions registered in the runner header.**
+- P1 `shares`, `wfq`: every user within 5% of its weighted share, and the classes at 1 : 2 : 4 within 5%: **holds** (0.989-1.019; 1 : 1.96 : 3.91).
+- P2 `shares`, `rr`: every user within 5% of an equal share: **holds** (0.989-1.002).
+- P3 `shares`: total served under `wfq` within 3% of `rr`'s: **holds** (15.60 against 15.79 /s on average, -1.2%).
+- P4 `tiers`, `wfq`: all 6 premium users within the SLO at worst p95 <= 0.3 s, and every best-effort user outside it: **holds** (6 of 6 at 0.16-0.24 s; 0 of 12).
+- P5 `tiers`, `rr` and `fifo`: all 18 users miss the SLO: **holds**.
+
+**Cost.**
+18 min wall clock for the 10 runs (12:11-12:29Z), plus about 1 min of checks; the lab's own GPU, no charge.
+
+**What it overturns.**
+- Nothing measured before; this extends G21's equal shares to weighted shares.
+- With weights, admission control is no longer the only answer to overload: a server can serve a paying class within the SLO beyond capacity and let a best-effort class degrade. This is cgroup `cpu.weight` applied to GPU updates in the application layer.
+- Not tested:
+  - weights combined with `--admission` or `--latest-wins` (the best-effort class would then drop stale keyframes instead of queueing for 12 s);
+  - a premium class that itself asks for more than its weighted part.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
