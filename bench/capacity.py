@@ -671,9 +671,11 @@ def serve_elastic(args):
     rank; user r joins at go + r * --join-every and, if admitted, is released every its current period until it
     leaves, --lifetime s after joining (0: at go + --duration). At each join bench/allocator.py elastic() admits or
     rejects the newcomer (every admitted user at its floor configuration must fit 0.89 GPU s per s), and at each join
-    and leave, unless --no-upgrade, spends the rest of the budget raising configurations; a user whose configuration
-    changes drops its releases already due under the old one, keeps its last release (served or dropped) and takes
-    the new period from it, but no earlier than the change, for every release from then on.
+    and leave, unless --no-upgrade, spends the rest of the budget raising configurations; the joins and leaves due at
+    one check are taken in order and only the last plan is applied, so a configuration changed and changed back within
+    a check is no change. A user whose configuration changes drops its releases already due under the old one, keeps
+    its last release (served or dropped) and takes the new period from it, but no earlier than the change, for every
+    release from then on.
     --join-jitter J (G29): user r joins at go + r * --join-every + U(0, J), seeded by --join-seed.
     --phase (G29): releases fall on the frame grid (go + m / 24 s); a newcomer, or a user whose configuration changes,
     takes its next release in the coming period at the frame bench/allocator.py place() picks, where the other users'
@@ -733,7 +735,7 @@ def serve_elastic(args):
                 next_release[rank] = after(rank, next_release[rank])
 
         while True:
-            now = time.time()
+            now, plan = time.time(), None
             while events and events[0][0] <= now:
                 _, joining, who = events.pop(0)
                 if joining:
@@ -749,25 +751,23 @@ def serve_elastic(args):
                     phases.pop(who, None)
                     accepted, plan, load = allocator.elastic(cells, floors, admitted, None, upgrade=args.upgrade)
                     emit(who, event="left", at=now, load=load)
-                else:
-                    continue
-                for rank, key in sorted(plan.items()):
-                    if config.get(rank) != key:
-                        if rank in config:  # a change, not the newcomer's first configuration
-                            drop(rank, min(now + 1e-9, leave[rank] - 1e-9), at_change=True)
-                        config[rank], not_before[rank] = key, now
-                        if args.phase:
-                            phases.pop(rank, None)
-                            earliest = max(frame_of(now), frame_of(join[rank]),
-                                           frame_of(last_release[rank]) + 1 if rank in last_release else 0)
-                            first = allocator.place(phases, key[1], earliest, horizon)
-                            phases[rank] = (key[1], first % key[1])
-                            next_release[rank] = t0 + first / allocator.FPS
-                        elif rank in last_release:
-                            next_release[rank] = after(rank, last_release[rank])
-                        emit(rank, event="config", at=now, gap=key[1], period=cells[key]["period"],
-                             quality=cells[key]["quality"], load=load,
-                             **({"next_release": next_release[rank]} if args.phase else {}))
+            for rank, key in sorted((plan or {}).items()):  # the check's last plan against the configurations before it
+                if config.get(rank) != key:
+                    if rank in config:  # a change, not the newcomer's first configuration
+                        drop(rank, min(now + 1e-9, leave[rank] - 1e-9), at_change=True)
+                    config[rank], not_before[rank] = key, now
+                    if args.phase:
+                        phases.pop(rank, None)
+                        earliest = max(frame_of(now), frame_of(join[rank]),
+                                       frame_of(last_release[rank]) + 1 if rank in last_release else 0)
+                        first = allocator.place(phases, key[1], earliest, horizon)
+                        phases[rank] = (key[1], first % key[1])
+                        next_release[rank] = t0 + first / allocator.FPS
+                    elif rank in last_release:
+                        next_release[rank] = after(rank, last_release[rank])
+                    emit(rank, event="config", at=now, gap=key[1], period=cells[key]["period"],
+                         quality=cells[key]["quality"], load=load,
+                         **({"next_release": next_release[rank]} if args.phase else {}))
             active = [rank for rank in admitted if next_release[rank] < leave[rank]]
             if not active and not events:
                 break

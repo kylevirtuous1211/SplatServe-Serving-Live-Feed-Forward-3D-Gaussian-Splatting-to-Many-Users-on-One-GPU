@@ -8,12 +8,13 @@ upgrades and once without. Checks:
   - no release served or dropped after a configuration decision is before it, but the join's own at the admission;
   - without upgrades every admitted user keeps its floor configuration;
   - with users leaving 3 s after joining: no release after a user leaves, and every user's sequence of
-    configurations equals the allocator's replayed over the same joins and leaves;
+    configurations equals the allocator's replayed over the same joins and leaves, a leave and a join at the same
+    instant applied as one plan;
   - with an update 8x slower than the cells say (a backlog at every leave and change), with and without upgrades:
     every release before a user's leave is logged once, served or dropped at a change or at the leave, and the
     releases are the ones the rule in serve_elastic's docstring gives from the logged join and configurations.
 Prints ELASTIC_OK. Usage (in the StreamSplat image, no --gpus): python probes/elastic_check.py"""
-import argparse, json, math, sys, tempfile, time
+import argparse, itertools, json, math, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench"))
@@ -107,17 +108,17 @@ LIFE = 3.0
 rows = run(True, LIFE)
 events = sorted([(rank * JOIN, 1, rank) for rank in range(N)] + [(rank * JOIN + LIFE, 0, rank) for rank in range(N) if rank * JOIN + LIFE < DURATION])
 admitted, want = set(), {}
-for at, joining, who in events:
-    if joining:
-        accepted, plan, _ = allocator.elastic(cells, dict(enumerate(FLOORS)), admitted, who)
-        if accepted:
-            admitted.add(who)
-    elif who in admitted:
-        admitted.discard(who)
-        _, plan, _ = allocator.elastic(cells, dict(enumerate(FLOORS)), admitted, None)
-    else:
-        continue
-    for rank, key in plan.items():
+for _, instant in itertools.groupby(events, key=lambda event: event[0]):
+    plan = None
+    for _, joining, who in instant:
+        if joining:
+            accepted, plan, _ = allocator.elastic(cells, dict(enumerate(FLOORS)), admitted, who)
+            if accepted:
+                admitted.add(who)
+        elif who in admitted:
+            admitted.discard(who)
+            _, plan, _ = allocator.elastic(cells, dict(enumerate(FLOORS)), admitted, None)
+    for rank, key in (plan or {}).items():
         if not want.get(rank) or want[rank][-1] != key[1]:
             want.setdefault(rank, []).append(key[1])
 for rank in range(N):
