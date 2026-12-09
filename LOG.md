@@ -2354,9 +2354,10 @@ check "$PWD" elastic_replay.py  # the rule now: one line per scenario and arm
 OLD=$(mktemp -d); git archive 5adf04e bench | tar -x -C "$OLD"; mkdir "$OLD/probes"; cp probes/elastic_check.py probes/elastic_replay.py "$OLD/probes/"
 check "$OLD" elastic_check.py   # 5adf04e's server: AssertionError in no_backfill, exit 1
 check "$OLD" elastic_replay.py  # the old rule
-bash experiments/isolation/run_G32_weights.sh metrics        # G32's numbers quoted below
-bash experiments/capacity/run_G27_elastic-quality.sh metrics # G27's
-bash experiments/capacity/run_G29_phase.sh metrics           # G29's
+# G32's, G27's and G29's numbers quoted below, only where their runs' outputs/ are, the host that ran them:
+bash experiments/isolation/run_G32_weights.sh metrics
+bash experiments/capacity/run_G27_elastic-quality.sh metrics
+bash experiments/capacity/run_G29_phase.sh metrics
 ```
 
 **Result.**
