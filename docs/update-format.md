@@ -1,0 +1,49 @@
+# The update format (SSU1)
+
+One message is one StreamSplat update for one user: the Gaussians predicted from the user's (previous, new) keyframe pair.
+The server sends it as one WebSocket binary frame on `ws://<server>/user/<rank>` (`bench/capacity.py --stream`), and the viewers save it as one `.ssu` file (`bench/stream_client.py --record`).
+The Python encoder and decoder are `bench/update_format.py`; `probes/update_format_check.py` checks them.
+
+## Layout
+
+All numbers are little-endian.
+
+| Bytes | Content |
+|---|---|
+| 0-3 | `SSU1` |
+| 4-7 | uint32 `L`, the length of the JSON header |
+| 8 to 8+L | the JSON header (UTF-8), padded with spaces so that the payload starts at a multiple of 8 |
+| 8+L to end | the payload: the fields one after another, each C-contiguous, at the header's `offset` (bytes from the payload start); every offset is a multiple of 4 |
+
+The header:
+
+```json
+{"format": "q8", "count": 73728, "anchors": [0.0, 1.0],
+ "user": 3, "keyframe": 17, "release": 1795957713.89, "server_end": 1795957713.95,
+ "fields": [{"name": "xyz", "shape": [73728, 2, 3], "dtype": "uint16", "offset": 0, "bytes": 884736,
+             "min": [6 numbers], "step": [6 numbers]}, ...]}
+```
+
+- `format`: `fp32`, `fp16` or `q8`.
+- `user`, `keyframe`: the user's rank and the index of the new keyframe (the pair is `keyframe - 1`, `keyframe`).
+- `release`, `server_end`: Unix times (s) when the keyframe was released and when the server finished the update.
+- `fields`: always in the order `xyz`, `rot`, `scale`, `opacity`, `rgb`; `dtype` is `float32`, `float16`, `uint16` or `uint8`.
+- In `q8`, a field is stored as unsigned integers `q`, one channel per entry of the flattened trailing axes (`xyz` has 6 channels: static x, y, z, then velocity x, y, z), and `value = min[c] + q * step[c]`. `xyz` uses uint16, every other field uint8.
+
+With OptD's 73,728 Gaussians a message is about 6.49 MB in `fp32`, 3.24 MB in `fp16` and 2.07 MB in `q8`.
+
+## The fields
+
+`count` Gaussians: the first half come from the older keyframe (anchor time 0), the second half from the newer one (anchor time 1).
+For a time `t` (0 at the older keyframe, 1 at the newer) and a Gaussian with anchor `a`, let `dt = t - a`. StreamSplat's renderer (`third_party/StreamSplat/gaussian_renderer_dynamic/__init__.py`, `render`) computes:
+
+| Field | Shape | At time t |
+|---|---|---|
+| `xyz` | [N, 2, 3] | position `xyz[:, 0] + dt * xyz[:, 1]` (static position plus velocity) |
+| `rot` | [N, 2, 4] | quaternion (w, x, y, z) `rot[:, 0] + dt * rot[:, 1]`, used as is: StreamSplat's rasterizer does not normalise it (`forward.cu`, `computeCov3D`), so a viewer that does draws different shapes |
+| `scale` | [N, 2] | scales `(s0, (s0 + s1) / 2, s1)` for x, y, z |
+| `opacity` | [N, 3] | `o0 * sigmoid(-o1 * (abs(dt) - o2)) / sigmoid(o1 * o2)` with `(o0, o1, o2) = opacity[:, 0:3]` |
+| `rgb` | [N, 3] | colour in 0..1, no spherical harmonics |
+
+The position's second coordinate is a normalised inverse depth: where it lies in 0..1, the depth is `1 / (y * 9.8 + 0.2)`; elsewhere the renderer moves the Gaussian out of view (`y - 10`).
+The camera is fixed and orthographic: rotation `[[1, 0, 0], [0, 0, 1], [0, -1, 0]]` (world y is the viewing direction), no translation, the view spanning -1..1 in x and z, near 0 and far 10; the image is 288 x 512, background grey 0.5.
