@@ -1969,6 +1969,142 @@ The bug checks passed; every run's ready lines matched its arm and no thread run
 
 ---
 
+## G21 - One user sending 10 keyframes per second pushes all 10 other users past the 1 s SLO when the server serves the oldest update first; serving the users in turn keeps all 10 within 0.14 s p95, for 2% less throughput
+
+**Question.**
+Issue #5's first step: does one user who sends keyframes faster than the others delay them on G16's one-process server, and does serving the users round-robin keep the others within the SLO?
+Plan `misty-painting-summit`, approved in plan mode on 2026-11-29.
+Registered and run as G19 in PR #13; renamed G21 because PR #10 had taken G19 for admission control.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header, committed before any run (b86615d, as G19, in PR #13).
+- Both attempts ran the server at b86615d, on `develop` before PR #10.
+  This branch puts the same change on top of #10 (e4ba312); with #10's two switches off, #10 adds only skipped checks to the server loop, and both CPU bug checks pass on it, but the runs were not repeated there.
+- G16's `depthbf16` server (batch 1, `--cache --bf16 --nosync --no-checkpointing --graphs --depth-bf16`, compile off), 10 normal users at 1 Hz with evenly staggered phases, 60 s, 3 warm-ups, SLO p95 <= 1.0 s with every expected update.
+- A heavy user (rank 0, `--heavy-period 1/r`) sends r = 0 (absent), 2, 5 or 10 keyframes per second.
+- Two arms on the same server code, differing only in `--policy` (2f76cd7): `fifo`, oldest release first, the server as it was and the matched control; `rr`, users with a released update take turns.
+- Every update costs about the same, so deficit round-robin is round-robin here; EDF orders like `fifo` when every user has the same SLO.
+- Arms interleaved at every point, 2 repeats (n = 2).
+- Bug checks: `probes/scheduler_check.py` on the CPU (fixed orders, then a simulated server where `rr` must keep the round-robin invariant and `fifo` must break it); every run's ready lines carry its policy and periods; every `rr` run keeps the invariant.
+- Two attempts, the same commit and command:
+  - first, 2026-11-29 14:03-15:03Z, while another project's CPU-only sweep kept 20-29 processes busy on the 32 cores (load average 30-36);
+  - second, 23:12-23:42Z, after the load average had stayed below 8 for 10 minutes and G16's step 0 had come back within 5% (load average at most 13.5 during the run).
+- The second attempt is the result; the first is reported below, because it ran a slower server than the one registered.
+
+**Command.**
+```
+bash experiments/isolation/run_G21_heavy-user-round-robin.sh                    # the run
+bash experiments/isolation/run_G21_heavy-user-round-robin.sh metrics            # every number in the table, from outputs/isolation/G21
+G21_OUT=outputs/isolation/G21-cpu-loaded bash experiments/isolation/run_G21_heavy-user-round-robin.sh metrics   # the first attempt
+python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["points"]; print(*sorted({(r, p, round(v["svc_p50_mean"]*1e3), round(v["gpu_util_mean"])) for r in m for p in m[r] for v in m[r][p].values()}, key=lambda t: (float(t[0]), t[1])))' outputs/isolation/G21/metrics.json   # service p50 (ms) and GPU use per run
+# G16's step 0 (reproduce.sh smoke's measure line, into another directory), then updates/s, service and depth p50 (ms) per run:
+python3 -c 'import json,glob; [print(d, round(len(r)/(max(x["end"] for x in r)-min(x["start"] for x in r)),2), round(u["svc_p50"]*1e3,1), round(u["svc_depth_p50"]*1e3,1)) for d in sorted(glob.glob("outputs/isolation/G21/step0-idle/step0/*_r?")+glob.glob("outputs/isolation/G21-cpu-loaded/backtoback/*")) for r in [[x for f in glob.glob(d+"/user*.jsonl") for x in map(json.loads,open(f)) if x["event"]=="update"]] for u in [json.load(open(d+"/summary.json"))["users"][0]]]'
+```
+
+**Result.**
+The bug checks passed: the CPU check (simulated `rr` 0 violations, `fifo` 183), every ready line, and 0 violations in every `rr` run.
+No run was contaminated and none was redone in the second attempt; the service p50 was 60-65 ms in every run, G16's 60-62 ms.
+
+Worst p95 over the 10 normal users (s), how many of them miss the SLO, and total updates served per second (r1, r2):
+
+| r | `fifo` worst p95 | `fifo` miss | `rr` worst p95 | `rr` miss | `rr` / `fifo` worst p95 | `fifo` served/s | `rr` served/s |
+|---|---|---|---|---|---|---|---|
+| 0 | 0.069, 0.069 | 0, 0 | 0.069, 0.070 | 0, 0 | 1.01x | 10.00, 10.00 | 10.00, 10.00 |
+| 2 | 0.113, 0.104 | 0, 0 | 0.117, 0.112 | 0, 0 | 1.06x | 12.00, 12.00 | 12.00, 12.00 |
+| 5 | 0.257, 0.208 | 0, 0 | 0.132, 0.133 | 0, 0 | 0.57x | 15.00, 15.00 | 14.97, 14.97 |
+| 10 | 13.55, 14.38 | 10, 10 | 0.138, 0.133 | 0, 0 | 0.010x | 15.63, 15.33 | 15.20, 15.08 |
+
+- At r = 10 demand is 20 updates/s against G16's 15.71 back to back, so the server falls behind under both arms.
+- Under `fifo` the heavy user's backlog is always the oldest, so it takes 7.70 and 7.55 updates/s, above its max-min fair share (5.63 and 5.33), and every normal user waits behind it; `fifo` broke the round-robin invariant 3,979 and 3,901 times.
+- Under `rr` the heavy user gets 5.20 and 5.08 updates/s, its fair share, and only its own backlog grows: its p95 is 27.1 and 28.0 s against 13.1 and 14.0 s under `fifo`.
+- The normal users' worst p95 under `rr` still rises from 0.069 s at r = 0 to 0.135 s at r = 10 (1.95x): each of them can wait behind one heavy update, so the isolation is bounded, not complete.
+- At r = 5 (15 updates/s, 0.95 of the back-to-back rate) both arms pass; `fifo`'s worst p95 is 1.75x `rr`'s.
+- Jain's index over served / fair share: 0.963 and 0.954 under `fifo` at r = 10 while all 10 normal users miss the SLO, and 1.000 under `rr` by construction (the fair shares are computed from what was served). It does not separate the arms, as registered.
+
+The first attempt, under the CPU sweep:
+- The server ran 84-88 ms per update, about G16's `fast` arm (84 ms), and GPU use at saturation was 58-65% against 90-93% in the second attempt.
+- One `depthbf16` user back to back gave 11.77 updates/s (service 83.9 ms, depth stage 51.1 ms) at load average 30, and 11.65 at about 22; after the sweep ended, 15.61 and 15.49 (61.5 and 62.9 ms, depth 27.4 and 29.2 ms), -1.0% from G16, and `fast` 11.34 and 11.56, -1.7%.
+- So the slowdown came from the machine, not from the policy code: the same default server was as slow under the same load, and `bench/capacity.py`'s change (2f76cd7) touches only the order of the users. Why CPU load slows the depth stage in particular was not tested.
+- With the server near 11.7 updates/s, r = 2 (12 updates/s) already exceeded it: `fifo` failed at r = 2, 5 and 10 (all 10 normal users missing, worst p95 2.6-27.8 s), and `rr` passed at every r (worst p95 0.18-0.31 s).
+- The contamination check (`foreign_procs`) sees only GPU compute processes, so it passed every one of these runs.
+
+**Against the predictions registered in the runner header (second attempt).**
+- P1 at r = 0 and 2 both arms meet the SLO and the worst p95 differs by at most 30%: **holds** (1.01x and 1.06x). In the first attempt it was refuted at r = 2, by the slower server.
+- P2 at r = 10 all 10 normal users miss the SLO under `fifo`: **holds**, in both repeats.
+- P3 at r = 10 all 10 normal users meet the SLO under `rr`: **holds** (worst p95 0.138 and 0.133 s).
+- P4 served/s differs by less than 5% at every r: **holds**; the largest gap is at r = 10, where `rr` serves 2.2% fewer (15.14 against 15.48, mean of 2). The gap is not attributed.
+
+**Cost.**
+About 95 GPU minutes over both attempts and the checks, and an 8-hour wait for the CPU; the lab's own machine, no charge.
+
+**What it overturns.**
+- No measured number.
+- It scopes G16's capacity of 14: that holds only when every user sends at 1 Hz. Under the `fifo` server, 10 users at 1 Hz and one at 10 Hz, 11 users in all, put all 10 past the SLO.
+- A run whose `foreign_procs` is empty can still be slowed by CPU load from other jobs (service 84 against 62 ms here); the runners do not check for it.
+
+---
+
+## G31 - Putting the heavy user in its own process capped at 35% of the SMs under MPS keeps all 10 normal users within the SLO (worst p95 0.13 s), as round-robin does in one process; two processes without the cap, under time-slicing or MPS, isolate nobody (13.7-15.2 s). The cap costs 4% of throughput, 3.6-4.0 GB of memory and 8% more energy per update, and slows the normal users' updates from 63 to 91 ms
+
+**Question.**
+Issue #5, the hardware-layer control.
+G21 kept 10 normal users within the SLO next to one user sending 10 keyframes per second by serving the users round-robin in one process (software isolation).
+Does putting the heavy user in its own process, limited by MPS to a share of the SMs (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`), isolate the normal users as well, and at what cost?
+Registered in plan mode, approved 2026-12-03.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (dacb6ab), as approved in plan mode.
+- This branch merges G21 (`--policy`, `--heavy-period`) onto G30's server and adds `--split heavy` (with `--servers 2`: rank 0 alone in server 1, the other users in server 0) and `--sm-share` (with `--mps`: each server container's `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`), plus board power in the nvidia-smi samples (`power_w_mean`).
+- Server: G22's (OptD with pinned frames, ViT-L depth, batch 1, 3 warm-ups, compile off). 10 normal users at 1 Hz with evenly staggered phases and a heavy user (rank 0) at r = 10 or 5 keyframes per second, 60 s, SLO p95 <= 1 s with every expected update.
+- Arms: `fifo` (one process, oldest release first: G21's control), `rr` (one process, round-robin: G21's software isolation), `ts2` (two processes, heavy alone in one, time-slicing), `mps2` (the same under MPS), `cap` (`mps2` with the heavy process at 35% of the SMs and the normal one at 100%; 35% is about the heavy user's max-min fair share, 5.5 of about 15.5 updates/s).
+- Step 0 (positive control for the share): one user back to back under MPS at 100% and 35%, 2 repeats each; gate: stop if 35% runs at >= 0.90x. Step 1: r = 10 and 5, arms interleaved per r and repeat, 2 repeats.
+- Bug checks, exit 3 on failure: `probes/scheduler_check.py`; every run's ready lines carry its arm's policy, periods, server split and SM share; `rr` keeps the round-robin invariant; no crash or OOM. All passed (`rr` 0 violations; `fifo` at r = 10 broke it about 4,050 times, the positive control).
+- Run 2026-12-03 13:13-13:56Z at dacb6ab (every `meta.json`, not dirty), default clocks; 24 runs, none redone, `foreign_procs` empty in all.
+
+**Command.**
+```
+bash experiments/isolation/run_G31_sm-share.sh           # resumable
+bash experiments/isolation/run_G31_sm-share.sh metrics   # re-derives outputs/isolation/G31/metrics.json
+```
+
+**Result.**
+Step 0: 16.32 updates/s at 100% of the SMs, 11.73 at 35% (0.72x; median service 60.6 against 84.9 ms), so the share binds and step 1 ran.
+
+r = 10 (demand 20 updates/s, above the server's 15.7):
+
+| arm | normal users within SLO, r1, r2 | normal worst p95 (s) | normal service p50 (ms) | heavy served (/s) | heavy service p50 (ms) | served (/s) | Jain | GPU MiB | power (W) | J / update |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `fifo` | 0, 0 | 11.9, 12.5 | 62.8 | 7.9 | 62.8 | 16.1 | 0.97 | 4,738 | 280 | 17.4 |
+| `rr` | **10, 10** | **0.125, 0.125** | 63.1 | 5.8 | 63.0 | 15.8 | 1.00 | 4,738 | 277 | 17.5 |
+| `ts2` | 0, 0 | 15.2, 15.1 | 134.5 | 7.4 | 134.6 | 15.0 | 0.94 | 8,627-8,931 | 276 | 18.3 |
+| `mps2` | 0, 0 | 13.8, 13.7 | 129.8 | 7.7 | 129.9 | 15.6 | 0.96 | 9,052 | 291 | 18.7 |
+| `cap` | **10, 10** | **0.130, 0.127** | 91.1 | 5.1 | 205.4 | 15.1 | 1.00 | 8,342-8,742 | 288 | 19.0 |
+
+- **The SM cap isolates as well as round-robin**: all 10 normal users within the SLO at 0.13 s worst p95, against 0.125 under `rr`; the heavy user gets its max-min fair share in both (Jain 1.00).
+- **A second process alone isolates nobody**: under time-slicing or MPS without a cap, the two processes split the GPU about evenly, each update takes 130-135 ms, the normal process needs 1.3 s of work per second, and every normal user misses the SLO (13.7-15.2 s), worse than one `fifo` process.
+- **The cap's isolation is not free**: the normal users' updates take 91 ms against 63 under `rr` (1.45x), since the heavy process still runs beside them on the remaining SMs and shares memory bandwidth; 10 of them then use about 0.91 s of their process's second, so the normal process has almost no headroom left, where `rr` would admit about 5 more users. Total served 15.1 against 15.8 updates/s (-4.3%); a second process holds 3.6-4.0 GB more; energy per update 19.0 against 17.5 J (+8.5%).
+
+r = 5 (demand 15, just below capacity): every arm passes (worst p95 0.12-0.13 s for `fifo`, `rr`, `cap`; 0.16 `mps2`; 0.19-0.24 `ts2`), all serving 15.0 updates/s; the normal users' updates take 90-98 ms in every two-process arm against 62 in one process; 18.1-18.2 J per update in one process against 18.3-19.1 in two.
+
+**Null.**
+`fifo`: the same scenario on one process with the server as it was, interleaved at every r and repeat; `ts2` and `mps2`: the same two processes as `cap` without the share, which separates the effect of the cap from that of the second process.
+
+**Against the predictions registered in the runner header.**
+- P1 r = 10: `fifo`'s normal users all miss the SLO, `rr`'s all meet it: **holds** (0 and 10 of 10 in both repeats).
+- P2 r = 10: `ts2` and `mps2` leave at least half the normal users outside the SLO: **holds** (all 10 miss in both).
+- P3 r = 10: `cap` keeps every normal user within the SLO, worst p95 0.1-0.6 s: **holds** (0.127-0.130 s).
+- P4 r = 10: `cap` serves 5-25% fewer updates than `rr`; heavy user 2-5 /s under `cap`, 4.5-5.5 under `rr`: **refuted**, all three just outside, in the cap's favour: 4.3% fewer, 5.1 /s under `cap`, 5.8 /s under `rr`.
+
+**Cost.**
+43 min wall clock for the 24 runs (13:13-13:56Z), plus about 2 min of checks; the lab's own GPU, no charge.
+
+**What it overturns.**
+- G26 found that a second process adds no capacity; G31 finds that without a share it also removes isolation: an extra process is only useful with a cap on it.
+- Hardware-layer isolation (an MPS SM cap) and software-layer isolation (round-robin in one process) give the same latency protection here, but the cap costs 4% of throughput, 3.6-4.0 GB, 8.5% more energy per update, and 45% longer updates for the protected users, leaving them little headroom. On this GPU the application-layer scheduler is the better isolation mechanism; the cap is the fallback when the tenants cannot share one process.
+- Not tested: other shares (35% only), more normal users under `cap` (the 1.45x service suggests about 10 is its limit), and the cause of the slowdown beside the capped process (SM sharing or memory bandwidth; Nsight would tell).
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
@@ -2001,3 +2137,4 @@ The bug checks passed; every run's ready lines matched its arm and no thread run
 | Without phase placement, worst p95 under elastic upgrades with joins spread at random over each 2 s is 0.70-1.05 s (G29 P4, reported) | G29 | 1.059-1.062 s; both runs failed the SLO (the replay gave 0.985 s). |
 | Running the JPEG decode on its own thread keeps back-to-back StreamSplat at 0.97-1.02x pre-decoded frames (G30 P1) | G30 | 0.969x; with `--period 0` every release is at go, so the thread decodes ahead, yet its CPU time still slows the loop. |
 | Decoding each keyframe in the GPU loop on the CPU keeps the worst p95 within 0.05 s of pre-decoded frames (G30 P4, reported) | G30 | 0.11-0.76 s against 0.07 at 11-13 users: the inline decode's p99 is 31 ms; on a thread the tail matches. |
+| Capping the heavy user's process at 35% of the SMs costs 5-25% of the updates served with round-robin, and leaves the heavy user 2-5 updates/s against 4.5-5.5 (G31 P4) | G31 | 4.3% (15.1 against 15.8 /s); the heavy user got 5.1 /s under the cap and 5.8 under round-robin, all just outside in the cap's favour. |
