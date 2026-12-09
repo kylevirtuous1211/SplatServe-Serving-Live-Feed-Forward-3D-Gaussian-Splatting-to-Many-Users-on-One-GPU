@@ -1647,6 +1647,76 @@ Mean over sequences (dB); the last two columns on the 24 sequences that every ga
 
 ---
 
+## G25 - Choosing the depth model and keyframe rate per user serves 19 users who all meet their quality floors, against 11 with the best single configuration and 9 with the report's; every admitted user met the 1 s SLO on the server
+
+**Question.**
+Issue #6, step 2.
+Each user declares a quality floor (the authors' `psnr_novel`); the server picks a depth model and a keyframe rate per user from G23's cost table and G24's quality table.
+How many users does that serve against one configuration for everyone, and do the admitted users meet the 1 s SLO on the real server?
+Registered in plan mode, approved 2026-11-30.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (6fba71b), as approved in plan mode, with the allocator's admissions computed before it (they follow from the two metrics files and the code).
+- `bench/allocator.py` (6fba71b, stdlib): a configuration is (depth model, keyframe gap); its cost is G23's median back-to-back service for the model divided by the period (gap / 24 s), its quality G24's `psnr_novel` for that model and gap on the 24 sequences every gap covers. Users arrive in rank order and are admitted with their configuration while the summed cost stays within 0.89 GPU seconds per second (G16's boundary). Five policies:
+  - `fixed`: the report's configuration for everyone, ViT-L at one keyframe per second, floors ignored;
+  - `single`: one configuration for everyone, the cheapest meeting the highest offered floor (issue #6's baseline);
+  - `per-user`: each user's cheapest configuration meeting its own floor;
+  - `per-user-rate` and `per-user-model`: `per-user` with the depth model fixed at ViT-L, or the rate at one per second.
+- `bench/capacity.py --plan` (6fba71b): a JSON list of `{depth_model, period}`, one per admitted user; batch 1, one depth model and depth graph per name the plan uses, each user released every its own period.
+- Floors in arrival order high, mid, low, repeated: 20.7, 18.1, 16.7 dB (ViT-L meets them at 2, 1 and 0.5 keyframes per second: 20.76, 18.14, 16.75). Offered N in 12, 24, 36.
+- Each (policy, N) plan ran on the server at G16's protocol (60 s, phases staggered, 3 warm-ups, compile off), OptD with pinned frames (G22, G23), 2 repeats. A run passes when every admitted user meets p95 <= 1 s with every keyframe served and no OOM.
+- The quality each user gets is the table's (offline DAVIS val means for its configuration), not measured in the run.
+- Bug checks, exit 3 on failure: `probes/plan_check.py` (no GPU: per-user periods, counts and ready lines); a GPU dry run of a 2-user plan mixing ViT-L and ViT-S; every timed run's ready lines carry its plan's model and period per user. G19's policy check still passes.
+- Run 2026-11-30 10:23-11:19Z at 6fba71b (every `meta.json`), default clocks; 30 timed runs, none redone or aborted, `foreign_procs` empty in all.
+
+**Command.**
+```
+G23_METRICS=<G23 metrics.json> G24_METRICS=<G24 metrics.json> bash experiments/capacity/run_G25_per-user-knobs.sh   # resumable
+bash experiments/capacity/run_G25_per-user-knobs.sh metrics   # re-derives outputs/capacity/G25/metrics.json
+```
+
+**Result.**
+The bug checks passed; every run's ready lines matched its plan.
+
+| policy | offered | admitted (meeting floor) | high / mid / low admitted | configurations | planned load | pass | worst p95 (s), r1, r2 | measured over planned updates/s |
+|---|---|---|---|---|---|---|---|---|
+| `fixed` | 12 | 12 (8) | 4 / 4 / 4 | ViT-L @ 1/s | 0.717 | 2/2 | 0.061, 0.062 | 1.0004 |
+| | 24, 36 | 14 (9) | 5 / 5 / 4 | ViT-L @ 1/s | 0.837 | 2/2, 2/2 | 0.063-0.065 | 1.0002 |
+| `single` | 12, 24, 36 | 11 (11) | 4 / 4 / 3 | ViT-S @ 2/s | 0.885 | 2/2 each | 0.044-0.047 | 1.0000-1.0001 |
+| `per-user` | 12 | 12 (12) | 4 / 4 / 4 | ViT-S @ 2, 1, 0.5/s | 0.563 | 2/2 | 0.084, 0.083 | 1.0007 |
+| | 24, 36 | 19 (19) | 6 / 7 / 6 | ViT-S @ 2, 1, 0.5/s | 0.885 | 2/2, 2/2 | 0.103-0.105 | 0.9998-0.9999 |
+| `per-user-rate` | 12 | 12 (12) | 4 / 4 / 4 | ViT-L @ 2, 1, 0.5/s | 0.837 | 2/2 | 0.145, 0.161 | 0.9997 |
+| | 24, 36 | 13 (13) | 4 / 4 / 5 | ViT-L @ 2, 1, 0.5/s | 0.867 | 2/2, 2/2 | 0.166-0.170 | 0.9997-0.9998 |
+| `per-user-model` | 12 | 8 (8) | 0 / 4 / 4 | ViT-S @ 1/s | 0.322 | 2/2 | 0.042, 0.040 | 1.0015 |
+| | 24 | 16 (16) | 0 / 8 / 8 | ViT-S @ 1/s | 0.644 | 2/2 | 0.041, 0.042 | 1.0003 |
+| | 36 | 22 (22) | 0 / 11 / 11 | ViT-S @ 1/s | 0.885 | 2/2 | 0.044, 0.044 | 1.0001 |
+
+- **All 30 runs passed**: every admitted user met p95 <= 1 s with every keyframe served, at planned loads up to 0.885.
+- **Users served at their floor, offered 24 or 36: `per-user` 19, `single` 11 (+73%), `fixed` 9** (14 admitted, but the 5 high-floor users get 18.14 dB against a 20.7 floor).
+- **Both knobs are needed**: the rate alone (`per-user-rate`) serves 13, the depth model alone (`per-user-model`) serves up to 22 but admits no high-floor user, since ViT-S at one keyframe per second cannot reach 20.7 dB.
+- **The cost table holds on the server**: the measured updates per second equal the plan's summed keyframe rate within 0.15% in every run, and the worst p95 at the highest planned load (0.885) is 0.044-0.105 s; `per-user`'s is the highest because its 2-per-second users release twice as often.
+- Median service per update: ViT-S plans 38.3-42.8 ms, ViT-L plans 57.8-62.2 ms; whole-GPU memory 2,634-2,984 MiB with ViT-S, 4,850-4,854 MiB with ViT-L.
+
+**Null.**
+`single`, issue #6's best single configuration, and `fixed`, the report's configuration (ViT-L at one keyframe per second, G16's server with G22's pinned frames), run on the same code and interleaved with `per-user` at every N and repeat.
+
+**Against the predictions registered in the runner header.**
+- P1 the allocator's admissions as listed: **holds** (identical).
+- P2 every admitted user meets the SLO in every run, refuted if a `per-user` or `single` run fails: **holds** (30 of 30).
+- P3 `per-user`'s worst p95 at offered 24 and 36 0.04-0.30 s: **holds** (0.103-0.105).
+- P4 measured updates per second within 1% of the plan's: **holds** (within 0.15%).
+- P5 `per-user` 19 users meeting their floors with 6-7 per class, `single` 11, `fixed` 9: **holds** (19 as 6/7/6; 11; 9).
+
+**Cost.**
+56 min wall clock for the 30 runs (10:23-11:19Z), plus about 3 min of checks; the lab's own GPU, no charge.
+
+**What it overturns.**
+- Issue #6's baseline: with users whose floors differ, no single configuration serves as many; the best one serves 11 where per-user choice serves 19, all meeting their floors, at the same 0.885 load.
+- The report's configuration serves 14 at one keyframe per second but leaves every high-floor user below its floor; its 14 is a count of users, not of users served at a quality they asked for.
+- The gain comes from the users' differing floors: with every user at the same floor, `per-user` and `single` coincide by construction. This entry measured one mix (a third at each of three floors); other mixes were not run.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
