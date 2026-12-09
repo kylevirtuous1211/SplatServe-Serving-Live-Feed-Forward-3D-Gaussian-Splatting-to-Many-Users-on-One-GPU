@@ -4,9 +4,10 @@
                                                the CPU and check the strict=False load (no unexpected key; missing
                                                keys only in the DINO condition encoder and the LPIPS / tracker
                                                modules, which the checkpoint never holds).
-  depth [--bf16] <frames-root> <depth-root> <seq>...
+  depth [--bf16] [--model vitl|vitb|vits] <frames-root> <depth-root> <seq>...
                                              : davis_bear.py depth for each sequence not yet marked .done;
-                                               --bf16 (G16) runs the depth model under bf16 autocast.
+                                               --bf16 (G16) runs the depth model under bf16 autocast;
+                                               --model (G23) picks the Depth Anything V2 size (default vitl).
   eval [--bf16] <frames-root> <depth-root> <jsonl> <split> <seq>...
                                              : every 6-frame window i..i+5 of each sequence, sampled and loaded as
                                                datasets/provider_davis.py does unshuffled (output_frames = 6 gives
@@ -52,12 +53,12 @@ def keycheck():
     print("KEYCHECK_OK")
 
 
-def depth(frames_root, depth_root, sequences, bf16=False):
+def depth(frames_root, depth_root, sequences, bf16=False, model_name="vitl"):
     from davis_bear import depth as depth_one
     for sequence in sequences:
         done = Path(depth_root) / sequence / ".done"
         if not done.exists():
-            depth_one(str(Path(frames_root) / sequence), str(Path(depth_root) / sequence), bf16)
+            depth_one(str(Path(frames_root) / sequence), str(Path(depth_root) / sequence), bf16, model_name)
             done.touch()
 
 
@@ -131,7 +132,10 @@ if __name__ == "__main__":
     elif mode == "depth":
         bf16 = arguments[0] == "--bf16"
         arguments = arguments[1:] if bf16 else arguments
-        depth(arguments[0], arguments[1], arguments[2:], bf16)
+        model_name = "vitl"
+        if arguments[0] == "--model":
+            model_name, arguments = arguments[1], arguments[2:]
+        depth(arguments[0], arguments[1], arguments[2:], bf16, model_name)
     elif mode == "eval":
         bf16 = arguments[0] == "--bf16"
         arguments = arguments[1:] if bf16 else arguments
