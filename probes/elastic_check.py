@@ -5,6 +5,7 @@ upgrades and once without. Checks:
   - the admissions and the configurations after each join equal bench/allocator.py elastic() called on the same
     sequence (the server applies the allocator's plan, nothing else);
   - between two of a user's releases the spacing is the period of its configuration at that time;
+  - a user served before a configuration change takes its next release no earlier than the change;
   - without upgrades every admitted user keeps its floor configuration;
   - with users leaving 3 s after joining: no release after a user leaves, and every user's sequence of
     configurations equals the allocator's replayed over the same joins and leaves.
@@ -29,6 +30,15 @@ def fake_server(args):
         return {"gaussians": 0, "service_depth": 0.0}, None
     step.skip = lambda rank, count: None
     return step, 0
+
+
+def no_backfill(rows):
+    """A user served before a configuration change takes its next release no earlier than the change."""
+    updates = [row for row in rows if row["event"] == "update"]
+    for change in (row for row in rows if row["event"] == "config"):
+        later = [row for row in updates if row["start"] >= change["at"]]
+        if later and later[0] is not updates[0]:
+            assert later[0]["release"] >= change["at"] - 1e-6, (change, later[0])
 
 
 def run(upgrade, lifetime=0.0):
@@ -66,6 +76,7 @@ for upgrade in (True, False):
         assert all(row["quality"] >= FLOORS[rank] and row["load"] <= 0.89 + 1e-9 for row in configs), (upgrade, rank)
         if not upgrade:
             assert [row["gap"] for row in configs] == [floor_gap[rank]], (rank, configs)
+        no_backfill(rows[rank])
         updates = [row for row in rows[rank] if row["event"] == "update"]
         for a, b in zip(updates, updates[1:]):
             spacing = b["release"] - a["release"]
@@ -92,6 +103,7 @@ for at, joining, who in events:
 for rank in range(N):
     got = [row["gap"] for row in rows[rank] if row["event"] == "config"]
     assert got == want.get(rank, []), (rank, got, want.get(rank))
+    no_backfill(rows[rank])
     left = next((row["at"] for row in rows[rank] if row["event"] == "left"), None)
     updates = [row for row in rows[rank] if row["event"] == "update"]
     assert (left is not None) == (rank * JOIN + LIFE < DURATION), (rank, left)
