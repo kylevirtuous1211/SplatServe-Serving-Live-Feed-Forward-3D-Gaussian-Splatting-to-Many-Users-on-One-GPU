@@ -1911,6 +1911,64 @@ The bug checks passed; every run's ready lines matched its arm.
 
 ---
 
+## G30 - Decoding each keyframe from a 512x288 JPEG costs one user against pre-decoded frames (14 to 13) whether it runs in the GPU loop or on its own thread, and the 16:9 upload itself costs one more (15 to 14); GPU decode serves 9; in the loop the CPU decode has a 31 ms p99 that the thread bounds under 10 ms
+
+**Question.**
+Issue #22.
+Every capacity so far (G16-G29) decoded and resized the clip before the run, so a timed update paid only the GPU work. With issue #20's uploads, each keyframe arrives as a 512x288 JPEG that the server must decode and resize for the depth model.
+What does that cost per update, and what is the 1 Hz capacity when the decode runs in the GPU loop on the CPU, on its own thread from the keyframe's release, or on the GPU?
+Registered in plan mode, approved 2026-12-02.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (f012792), as approved in plan mode.
+- `bench/capacity.py --upload {orig,pre,cpu,thread,gpu} --jpeg-quality 90` (f012792). `orig` is G22's server unchanged (the KITTI-360 clip is 448x336, 4:3, so the depth input is about 692x518). The other arms take each keyframe as a JPEG (torchvision `encode_jpeg`, quality 90) of the model's 512x288 frame, so the depth input becomes 924x518 (shorter side 518, multiples of 14), bilinear from the decoded frame: `pre` decodes and resizes at load, in page-locked memory (the matched control for decode cost); `cpu` decodes and resizes in the GPU loop, copies to page-locked staging and uploads; `thread` does the same on a thread that starts at the keyframe's release, the loop waiting if it is unfinished; `gpu` uses `decode_jpeg(device="cuda")` and resizes on the GPU.
+- Server otherwise G22's: OptD with pinned frames, ViT-L depth, batch 1, 3 warm-ups, compile off.
+- Step 0: one user back to back (`--n 1 --period 0 --max-updates 60`), arms interleaved, 2 repeats. Step 1: G16's 1 Hz protocol (60 s, SLO p95 <= 1 s, 60/60, no OOM) over each arm's own N grid (orig 14-17, pre/cpu/thread 11-16, gpu 6-11), arms interleaved per N and repeat, 2 repeats, G2's stopping rule per arm; capacity = the largest N where both repeats pass.
+- Bug checks, exit 3 on failure: every timed run's ready lines carry its arm's `--upload`; the thread arm raises if a decoded frame is not the clip frame its update takes. A GPU dry run (2 users per arm) passed before registration.
+- Run 2026-12-02 15:03-16:51Z at f012792 (every `meta.json`, not dirty), default clocks; 62 runs, none redone, `foreign_procs` empty in all.
+
+**Command.**
+```
+bash experiments/capacity/run_G30_jpeg-upload.sh           # resumable
+bash experiments/capacity/run_G30_jpeg-upload.sh metrics   # re-derives outputs/capacity/G30/metrics.json
+```
+
+**Result.**
+The bug checks passed; every run's ready lines matched its arm and no thread run raised.
+
+| arm | step 0 updates/s (r1, r2) | against `pre` | service p50 back to back (ms) | 1 Hz capacity | worst p95 at capacity (s) | decode in the loop, p50 at 11-13 users (ms) |
+|---|---|---|---|---|---|---|
+| `orig` | 16.69, 16.41 | 1.13x | 59.9 | **15** | 0.066 | - |
+| `pre` | 14.68, 14.57 | 1.00x | 68.3 | **14** | 0.549, 0.490 | - |
+| `cpu` | 13.95, 13.48 | 0.94x | 70.3 | **13** | 0.328, 0.455 | 2.2-4.6 |
+| `thread` | 14.12, 14.23 | 0.97x | 68.9 | **13** | 0.082, 0.081 | 5.0-8.0 (wait) |
+| `gpu` | 9.28, 9.32 | 0.64x | 106.1 | **9** | 0.121, 0.122 | in the service |
+
+- **The 16:9 upload costs a user before any decoding**: `pre` (the same frames as JPEG, decoded at load) serves 14 against `orig`'s 15, because the depth input grows from 692x518 to 924x518; back to back `pre` is 0.88x `orig`.
+- **Decoding costs one more user, wherever it runs on the CPU**: `cpu` and `thread` both serve 13. At 14 users `thread` fails (1.21 s), with its decode wait at 0.02 ms: the loop is behind, so the frame is always ready, and the loss is the decode's CPU time contending with the loop.
+- **The decode in the loop has a long tail, the thread does not**: at 12-13 users the `cpu` arm's decode is 2.1-3.3 ms at p50 but 30.8-32.3 ms at p99 (max 38.5), so its worst p95 swings (0.15-0.76 s at 12) where `pre` holds 0.07; on its own thread the wait is 5.0-8.0 ms at p50 and at most 9.4 ms at p99, and the worst p95 stays within 0.01 s of `pre` (0.077-0.082 s at 11-13).
+- **GPU decode is the worst choice in this torchvision**: about 41 ms per frame, 106 ms per update, capacity 9.
+- Whole-GPU memory 5.3-5.5 GB in the JPEG arms against 4.9 GB in `orig` (the larger depth input).
+
+**Null.**
+`pre`: the same JPEG frames, resized to the same depth input, decoded before the run, interleaved with every arm at every N and repeat. `orig` is the server every capacity since G22 used.
+
+**Against the predictions registered in the runner header.**
+- P1 step 0 against `pre`: `orig` 1.08-1.20x **holds** (1.13); `cpu` 0.90-0.98x **holds** (0.94); `thread` 0.97-1.02x **just below** (0.969); `gpu` 0.50-0.70x **holds** (0.64).
+- P2 capacity: `orig` 15, `pre` 13-14, `cpu` 12-14 and not above `pre`, `thread` 13-14 and equal to `pre` or one less, `gpu` 7-9; refuted if `cpu` serves more than `pre` or `thread` less than `cpu`: **holds** (15, 14, 13, 13, 9).
+- P3 median decode in the `cpu` arm's loop 1-8 ms: **holds** (2.1-4.6).
+- P4 worst p95 within 0.05 s of `pre` (reported): there is no N every arm passes (the grids do not all overlap). At 11-13, where `pre`, `cpu` and `thread` all pass: `thread` **holds** (within 0.008 s); `cpu` **fails** (0.11-0.76 s against 0.07).
+
+**Cost.**
+1 h 47 min wall clock for the 62 runs (15:03-16:51Z), plus about 3 min of checks; the lab's own GPU, no charge.
+
+**What it overturns.**
+- G16-G29's capacities assumed free frames. With issue #20's uploads the same ViT-L server serves 13, not 15: one user to the 16:9 depth input, one to the decode.
+- Where the decode runs matters for the tail, not the count: the GPU loop should not decode inline; a decode thread per release keeps the tail at `pre`'s.
+- Next: upload at the clip's aspect, or resize the depth input to 692x518 for any upload, to get the first user back; and a decode pool off the Python thread (a process or a native decoder) for the second.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
@@ -1941,3 +1999,5 @@ The bug checks passed; every run's ready lines matched its arm.
 | Every admitted user meets the 1 s SLO while elastic upgrades re-plan configurations at every join and leave (G27 P2) | G27 | Saturated `elastic` r1 failed at 1.000 s (r2 0.999 s): releases aligned on two slots per second, and measured service 9-10% above the table. |
 | Worst p95 with re-planning at every join and leave: 0.04-0.20 s at the floors, 0.04-0.40 s with upgrades (G27 P4) | G27 | 0.38-0.88 s and 0.48-1.00 s: up to 20 releases at one instant, since joins at whole seconds and harmonic periods align every user's phase. |
 | Without phase placement, worst p95 under elastic upgrades with joins spread at random over each 2 s is 0.70-1.05 s (G29 P4, reported) | G29 | 1.059-1.062 s; both runs failed the SLO (the replay gave 0.985 s). |
+| Running the JPEG decode on its own thread keeps back-to-back StreamSplat at 0.97-1.02x pre-decoded frames (G30 P1) | G30 | 0.969x; with `--period 0` every release is at go, so the thread decodes ahead, yet its CPU time still slows the loop. |
+| Decoding each keyframe in the GPU loop on the CPU keeps the worst p95 within 0.05 s of pre-decoded frames (G30 P4, reported) | G30 | 0.11-0.76 s against 0.07 at 11-13 users: the inline decode's p99 is 31 ms; on a thread the tail matches. |
