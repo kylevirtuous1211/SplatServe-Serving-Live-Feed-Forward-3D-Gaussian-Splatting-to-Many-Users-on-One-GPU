@@ -12,7 +12,8 @@ upgrades and once without. Checks:
     instant applied as one plan;
   - with an update 8x slower than the cells say (a backlog at every leave and change), with and without upgrades:
     every release before a user's leave is logged once, served or dropped at a change or at the leave, and the
-    releases are the ones the rule in serve_elastic's docstring gives from the logged join and configurations.
+    releases are the ones the rule in serve_elastic's docstring gives from the logged join and configurations;
+  - every user at gap 8 for its 3 s stay, 9 periods summed in epoch seconds: 9 updates and no drop.
 Prints ELASTIC_OK. Usage (in the StreamSplat image, no --gpus): python probes/elastic_check.py"""
 import argparse, itertools, json, math, sys, tempfile, time
 from pathlib import Path
@@ -54,7 +55,7 @@ def replay(rows, life):
     configs = [(row["at"], row["period"]) for row in rows if row["event"] == "config"]
     want, at, (since, period) = [], join, configs[0]
     for change, new in configs[1:] + [(math.inf, None)]:
-        while at < min(change + 1e-9, join + life - 1e-9):
+        while at < min(change + capacity.RELEASE_TOL, join + life - capacity.RELEASE_TOL):
             want.append(at)
             at = max(since, at + period)
         if new is not None:
@@ -62,10 +63,10 @@ def replay(rows, life):
     return want
 
 
-def run(upgrade, lifetime=0.0, slow=1.0):
+def run(upgrade, lifetime=0.0, slow=1.0, floors=FLOORS):
     out = Path(tempfile.mkdtemp())
     (out / "cells.json").write_text(json.dumps(CELLS))
-    (out / "floors.json").write_text(json.dumps(FLOORS))
+    (out / "floors.json").write_text(json.dumps(floors))
     args = argparse.Namespace(n=N, batch=1, warmup=1, period=1.0, duration=DURATION, max_updates=0, out=out, barrier=out,
                               elastic=str(out / "cells.json"), floors=str(out / "floors.json"), join_every=JOIN,
                               upgrade=upgrade, depth_model="vits", lifetime=lifetime, phase=False,
@@ -143,4 +144,9 @@ for upgrade in (False, True):
     assert drops["at_leave"] and (drops["at_change"] or not upgrade), ("the check cannot see a release left unlogged", drops)
     print(f"backlog, upgrade={upgrade}: every release before a leave served or dropped once "
           f"({drops['at_leave']} dropped at a leave, {drops['at_change']} at a change)")
+rows = run(False, LIFE, floors=[21.9] * N)
+for rank in range(N):
+    handled = [row["event"] for row in rows[rank] if row["event"] in ("update", "drop")]
+    assert handled == ["update"] * 9, (rank, handled)
+print(f"gap 8 for {LIFE} s: 9 updates and no drop for each of {N} users")
 print("ELASTIC_OK")

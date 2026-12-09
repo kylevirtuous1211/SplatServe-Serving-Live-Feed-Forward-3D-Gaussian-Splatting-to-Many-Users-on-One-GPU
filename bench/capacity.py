@@ -665,6 +665,9 @@ def serve(args):
         sys.exit(3)
 
 
+RELEASE_TOL = 1e-3  # epoch seconds are 2.4e-7 apart, and each release summed from the last loses up to 1e-7 (2e-5 in 50 s)
+
+
 def serve_elastic(args):
     """G27: users join over time and the server re-plans each user's keyframe period at every join.
     --elastic: the allocator's cells for one depth model (bench/allocator.py profile); --floors: one quality floor per
@@ -675,7 +678,7 @@ def serve_elastic(args):
     one check are taken in order and only the last plan is applied, so a configuration changed and changed back within
     a check is no change. A user whose configuration changes drops its releases already due under the old one, keeps
     its last release (served or dropped) and takes the new period from it, but no earlier than the change, for every
-    release from then on.
+    release from then on. A release within RELEASE_TOL of its user's leave is at the leave, not before it.
     --join-jitter J (G29): user r joins at go + r * --join-every + U(0, J), seeded by --join-seed.
     --phase (G29): releases fall on the frame grid (go + m / 24 s); a newcomer, or a user whose configuration changes,
     takes its next release in the coming period at the frame bench/allocator.py place() picks, where the other users'
@@ -746,7 +749,7 @@ def serve_elastic(args):
                     emit(who, event="admitted" if accepted else "rejected", join=join[who], load=load)
                 elif who in admitted:
                     admitted.discard(who)  # no release from now on; what was served stays served
-                    drop(who, leave[who] - 1e-9, at_leave=True)  # a release summed up to the leave is not before it
+                    drop(who, leave[who] - RELEASE_TOL, at_leave=True)
                     config.pop(who, None)
                     phases.pop(who, None)
                     accepted, plan, load = allocator.elastic(cells, floors, admitted, None, upgrade=args.upgrade)
@@ -754,7 +757,7 @@ def serve_elastic(args):
             for rank, key in sorted((plan or {}).items()):  # the check's last plan against the configurations before it
                 if config.get(rank) != key:
                     if rank in config:  # a change, not the newcomer's first configuration
-                        drop(rank, min(now + 1e-9, leave[rank] - 1e-9), at_change=True)
+                        drop(rank, min(now + RELEASE_TOL, leave[rank] - RELEASE_TOL), at_change=True)
                     config[rank], not_before[rank] = key, now
                     if args.phase:
                         phases.pop(rank, None)
@@ -768,7 +771,7 @@ def serve_elastic(args):
                     emit(rank, event="config", at=now, gap=key[1], period=cells[key]["period"],
                          quality=cells[key]["quality"], load=load,
                          **({"next_release": next_release[rank]} if args.phase else {}))
-            active = [rank for rank in admitted if next_release[rank] < leave[rank]]
+            active = [rank for rank in admitted if next_release[rank] < leave[rank] - RELEASE_TOL]
             if not active and not events:
                 break
             due = sorted((rank for rank in active if next_release[rank] <= now), key=lambda rank: next_release[rank])
