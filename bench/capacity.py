@@ -671,7 +671,8 @@ def serve_elastic(args):
     leaves, --lifetime s after joining (0: at go + --duration). At each join bench/allocator.py elastic() admits or
     rejects the newcomer (every admitted user at its floor configuration must fit 0.89 GPU s per s), and at each join
     and leave, unless --no-upgrade, spends the rest of the budget raising configurations; a user whose configuration
-    changes keeps its last release and takes the new period from it, but no earlier than the change.
+    changes keeps its last release and takes the new period from it, but no earlier than the change, for every
+    release from then on.
     --join-jitter J (G29): user r joins at go + r * --join-every + U(0, J), seeded by --join-seed.
     --phase (G29): releases fall on the frame grid (go + m / 24 s); a newcomer, or a user whose configuration changes,
     takes its next release in the coming period at the frame bench/allocator.py place() picks, where the other users'
@@ -715,11 +716,13 @@ def serve_elastic(args):
         leave = [min(join[rank] + args.lifetime, end_time) if args.lifetime else end_time for rank in range(args.n)]
         events = sorted([(join[rank], 1, rank) for rank in range(args.n)]  # a leave only if it comes before the end
                         + [(leave[rank], 0, rank) for rank in range(args.n) if leave[rank] < end_time])
-        admitted, config, next_release, last_release, count = set(), {}, {}, {}, {}
+        admitted, config, next_release, last_release, count, not_before = set(), {}, {}, {}, {}, {}
 
-        def after(rank, released):  # the release that follows released; with --phase, on the frame grid
+        def after(rank, released):  # the release that follows released, not before not_before; with --phase on the grid
             following = released + cells[config[rank]]["period"]
-            return t0 + round((following - t0) * allocator.FPS) / allocator.FPS if args.phase else following
+            if args.phase:
+                return t0 + max(round((following - t0) * allocator.FPS), frame_of(not_before[rank])) / allocator.FPS
+            return max(not_before[rank], following)
 
         while True:
             now = time.time()
@@ -744,7 +747,7 @@ def serve_elastic(args):
                     continue
                 for rank, key in sorted(plan.items()):
                     if config.get(rank) != key:
-                        config[rank] = key
+                        config[rank], not_before[rank] = key, now
                         if args.phase:
                             phases.pop(rank, None)
                             earliest = max(frame_of(now), frame_of(join[rank]),
@@ -752,8 +755,8 @@ def serve_elastic(args):
                             first = allocator.place(phases, key[1], earliest, horizon)
                             phases[rank] = (key[1], first % key[1])
                             next_release[rank] = t0 + first / allocator.FPS
-                        elif rank in last_release:  # never before the decision, as --phase's frame_of(now)
-                            next_release[rank] = max(now, last_release[rank] + cells[key]["period"])
+                        elif rank in last_release:
+                            next_release[rank] = after(rank, last_release[rank])
                         emit(rank, event="config", at=now, gap=key[1], period=cells[key]["period"],
                              quality=cells[key]["quality"], load=load,
                              **({"next_release": next_release[rank]} if args.phase else {}))
