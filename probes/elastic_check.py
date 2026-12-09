@@ -5,14 +5,15 @@ upgrades and once without. Checks:
   - the admissions and the configurations after each join equal bench/allocator.py elastic() called on the same
     sequence (the server applies the allocator's plan, nothing else);
   - between two of a user's releases the spacing is the period of its configuration at that time;
-  - a user served before a configuration change takes its next release no earlier than the change;
+  - no release served or dropped after a configuration decision is before it, but the join's own at the admission;
   - without upgrades every admitted user keeps its floor configuration;
   - with users leaving 3 s after joining: no release after a user leaves, and every user's sequence of
     configurations equals the allocator's replayed over the same joins and leaves;
-  - with an update 8x slower than the cells say (a backlog at every leave) and no upgrades: every release before a
-    user's leave is logged once, served or dropped.
+  - with an update 8x slower than the cells say (a backlog at every leave and change), with and without upgrades:
+    every release before a user's leave is logged once, served or dropped at a change or at the leave, and the
+    releases are the ones the rule in serve_elastic's docstring gives from the logged join and configurations.
 Prints ELASTIC_OK. Usage (in the StreamSplat image, no --gpus): python probes/elastic_check.py"""
-import argparse, json, sys, tempfile, time
+import argparse, json, math, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench"))
@@ -35,12 +36,29 @@ def fake_server(args, slow=1.0):
 
 
 def no_backfill(rows):
-    """A user served before a configuration change takes its next release no earlier than the change."""
-    updates = [row for row in rows if row["event"] == "update"]
-    for change in (row for row in rows if row["event"] == "config"):
-        later = [row for row in updates if row["start"] >= change["at"]]
-        if later and later[0] is not updates[0]:
-            assert later[0]["release"] >= change["at"] - 1e-6, (change, later[0])
+    """Every release served or dropped after a configuration decision is at or after it, but the join's own release,
+    which the admission keeps."""
+    configs = [index for index, row in enumerate(rows) if row["event"] == "config"]
+    for index in configs:
+        for row in rows[index + 1:]:
+            if row["event"] in ("update", "drop") and not (index == configs[0] and row["j"] == 0):
+                assert row["release"] >= rows[index]["at"] - 1e-6, (rows[index], row)
+
+
+def replay(rows, life):
+    """A user's releases by the rule in serve_elastic's docstring, from its logged join and configurations: from the
+    join, one every period, none before the last decision; at a change the releases due by then stay under the old
+    period and the next is the last of them plus the new period; none from the leave, life s after the join, on."""
+    join = next(row["join"] for row in rows if row["event"] == "admitted")
+    configs = [(row["at"], row["period"]) for row in rows if row["event"] == "config"]
+    want, at, (since, period) = [], join, configs[0]
+    for change, new in configs[1:] + [(math.inf, None)]:
+        while at < min(change + 1e-9, join + life - 1e-9):
+            want.append(at)
+            at = max(since, at + period)
+        if new is not None:
+            at, since, period = max(change, want[-1] + new), change, new
+    return want
 
 
 def run(upgrade, lifetime=0.0, slow=1.0):
@@ -111,17 +129,17 @@ for rank in range(N):
     assert (left is not None) == (rank * JOIN + LIFE < DURATION), (rank, left)
     assert left is None or all(row["release"] < left for row in updates), (rank, left)
 print(f"lifetime {LIFE} s: users left before the end as scheduled, configurations follow the allocator through {len(events)} events")
-rows, dropped = run(False, LIFE, slow=8.0), 0
-for rank in range(N):
-    joined = next(row["join"] for row in rows[rank] if row["event"] == "admitted")
-    period = next(row["period"] for row in rows[rank] if row["event"] == "config")
-    want, at = [], joined
-    while at < joined + LIFE:  # the server's own arithmetic: join, then + period
-        want.append(at)
-        at += period
-    handled = [row for row in rows[rank] if row["event"] in ("update", "drop")]
-    assert [(row["j"], row["release"]) for row in handled] == list(enumerate(want)), (rank, handled, want)
-    dropped += sum(row["event"] == "drop" for row in handled)
-assert dropped, "no release was waiting at a leave: the check cannot see one left unlogged"
-print(f"backlog at the leaves: every release before a leave served or dropped ({dropped} dropped)")
+for upgrade in (False, True):
+    rows, drops = run(upgrade, LIFE, slow=8.0), {"at_leave": 0, "at_change": 0}
+    for rank in (rank for rank in range(N) if any(row["event"] == "admitted" for row in rows[rank])):
+        no_backfill(rows[rank])
+        want = replay(rows[rank], LIFE)
+        handled = [row for row in rows[rank] if row["event"] in ("update", "drop")]
+        assert [row["j"] for row in handled] == list(range(len(want))), (upgrade, rank, handled, want)
+        assert all(abs(row["release"] - at) < 1e-6 for row, at in zip(handled, want)), (upgrade, rank, handled, want)
+        for why in drops:
+            drops[why] += sum(bool(row.get(why)) for row in handled)
+    assert drops["at_leave"] and (drops["at_change"] or not upgrade), ("the check cannot see a release left unlogged", drops)
+    print(f"backlog, upgrade={upgrade}: every release before a leave served or dropped once "
+          f"({drops['at_leave']} dropped at a leave, {drops['at_change']} at a change)")
 print("ELASTIC_OK")
