@@ -17,6 +17,7 @@ seconds per second (G16's capacity boundary: about 0.89 of the back-to-back rate
   per-user-rate, per-user-model : per-user with one knob only (ablations): the depth model fixed at ViT-L, or the
              keyframe rate fixed at one per second.
 
+  python bench/allocator.py profile <g23-metrics.json> <g24-metrics.json> <model> <cells-out.json>   (G27)
   python bench/allocator.py plan <g23-metrics.json> <g24-metrics.json> <policy> <floors-json> <plan-out.json>
       floors-json: a JSON list of floors in arrival order. Writes the admitted users' plan ({depth_model, period}
       per user, the format bench/capacity.py --plan reads) and prints a summary line as JSON.
@@ -72,6 +73,40 @@ def allocate(cells, floors, policy, margin=MARGIN):
     return out, load
 
 
+def floor_config(cells, floor):
+    """The cheapest configuration meeting the floor, or None."""
+    feasible = [key for key, cell in cells.items() if cell["quality"] >= floor]
+    return min(feasible, key=lambda key: cells[key]["cost"]) if feasible else None
+
+
+def elastic(cells, floors, admitted, newcomer=None, upgrade=True, margin=MARGIN):
+    """G27: re-plan when a user joins. floors: {rank: floor} of everyone ever offered; admitted: the ranks already
+    admitted. The newcomer is admitted if every admitted user plus it fits at its floor configuration; then, with
+    upgrade, the remaining budget raises users' configurations, each step the one with the most dB per GPU second
+    (ties to the lower rank), until nothing fits. Returns (newcomer admitted, {rank: (model, gap)}, load)."""
+    users = sorted(admitted)
+    base = {rank: floor_config(cells, floors[rank]) for rank in users}
+    load = sum(cells[key]["cost"] for key in base.values())
+    accepted = False
+    if newcomer is not None:
+        key = floor_config(cells, floors[newcomer])
+        if key is not None and load + cells[key]["cost"] <= margin + 1e-9:
+            base[newcomer], load, accepted = key, load + cells[key]["cost"], True
+    while upgrade:
+        best = None
+        for rank in sorted(base):
+            for key, cell in cells.items():
+                gain = cell["quality"] - cells[base[rank]]["quality"]
+                extra = cell["cost"] - cells[base[rank]]["cost"]
+                if gain > 0 and extra > 0 and load + extra <= margin + 1e-9 and (best is None or gain / extra > best[0]):
+                    best = (gain / extra, rank, key, extra)
+        if best is None:
+            break
+        _, rank, key, extra = best
+        base[rank], load = key, load + extra
+    return accepted, base, load
+
+
 def summary(cells, floors, decisions, load):
     admitted = [(rank, model, gap) for rank, model, gap in decisions if model]
     meets = [rank for rank, model, gap in admitted if cells[model, gap]["quality"] >= floors[rank]]
@@ -80,6 +115,12 @@ def summary(cells, floors, decisions, load):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "profile":  # G27: the cells of one depth model as JSON, for bench/capacity.py --elastic
+        _, _, g23, g24, model, out_path = sys.argv
+        cells = profile(g23, g24)
+        json.dump([{"model": key[0], "gap": key[1], **cell} for key, cell in sorted(cells.items()) if key[0] == model],
+                  open(out_path, "w"), indent=1)
+        sys.exit()
     mode, g23, g24, policy, floors_path, out_path = sys.argv[1:]
     assert mode == "plan"
     cells = profile(g23, g24)

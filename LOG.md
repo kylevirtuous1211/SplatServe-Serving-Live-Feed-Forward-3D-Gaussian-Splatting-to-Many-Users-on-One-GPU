@@ -1787,6 +1787,67 @@ Step 1, 1 Hz:
 
 ---
 
+## G27 - Re-planning at every join and leave lifts users 2.79 dB above their floors at light load and 0.81 dB when saturated, admitting the same users; but every release lands on one of two instants per second, so the worst p95 reaches 0.88 s at the floors and 1.00 s with upgrades, and one saturated run fails
+
+**Question.**
+Issue #6, step 3.
+G25's allocator holds every user at its floor; below capacity the rest of the GPU is idle.
+If the server re-plans at every join and leave and spends the leftover budget on higher keyframe rates, does every user rise above its floor while the same users are admitted, and does every admitted user still meet the 1 s SLO while configurations change under it?
+Registered in plan mode, approved 2026-12-01.
+
+**Setup.**
+- Lane: exploratory; registration in the runner header (9923bb9), as approved in plan mode, with the allocator's admissions and qualities replayed offline before it.
+- `bench/allocator.py elastic()` (9923bb9): a newcomer is admitted if every admitted user at its floor configuration plus the newcomer fits 0.89 GPU s per s (G25's rule); then, with upgrades, the configuration change with the most dB per GPU second that still fits is applied, repeatedly. Cells: ViT-S at gaps 5, 8, 12, 24, 48 (G23's median service, 40.2 ms; G24's `psnr_novel` on 24 sequences).
+- `bench/capacity.py --elastic` (9923bb9): user r joins at go + r x `--join-every` and leaves `--lifetime` s later; at each join and leave the server calls `elastic()` and applies its plan; a changed user takes its new period from its last release.
+- Arms: `floor` (`--no-upgrade`: every user at its floor configuration, G25's `per-user` online) and `elastic` (`--upgrade`).
+- 48 users offered, floors 20.7 / 18.1 / 16.7 dB in turn. Scenarios: light (a join every 3 s, 30 s stays, about 10 users at a time; 171 s) and saturated (every 2 s, 50 s stays, about 25 offered at a time; 144 s).
+- Server: OptD with pinned frames and ViT-S depth (G23), batch 1, 3 warm-ups, compile off; arms interleaved per scenario and repeat, 2 repeats. A run passes when every admitted user meets p95 <= 1 s with every release before its leave served and no OOM.
+- The quality a user gets is the table's for its configuration, weighted by the time each configuration held, not measured in the run.
+- Bug checks, exit 3 on failure: `probes/elastic_check.py` (no GPU: admissions and every configuration change equal the allocator replayed over the same joins and leaves, floors always met, load <= 0.89, no release after a leave); every timed run's ready lines carry its arm's upgrade flag, each user's floor and ViT-S. A GPU dry run (8 users) passed before registration.
+- Run 2026-12-01 11:22-12:10Z at 9923bb9 (every `meta.json`, not dirty; the same code is 78238a1 after rebasing onto G26's log entry), default clocks. Deviations: G27 ran before G26, against the plan's order (they share no code path or output). Seven attempts were moved to `_redo` as contaminated and rerun: two by another project's vLLM job, five by this project's G26 runner, which I started while an earlier G27 runner was still waiting for the GPU. The eight kept runs have `foreign_procs` empty.
+
+**Command.**
+```
+G23_METRICS=<G23 metrics.json> G24_METRICS=<G24 metrics.json> bash experiments/capacity/run_G27_elastic-quality.sh   # resumable
+bash experiments/capacity/run_G27_elastic-quality.sh metrics   # re-derives outputs/capacity/G27/metrics.json
+```
+
+**Result.**
+The bug checks passed; every run's ready lines matched its arm.
+
+| scenario | arm | pass | admitted / rejected | mean above floor, min (dB) | worst p95 (s), r1, r2 | reconfigurations | updates | median service (ms) | GPU util (%) |
+|---|---|---|---|---|---|---|---|---|---|
+| light | `floor` | 2/2 | 48 / 0 | 0.06, 0.05 | 0.385, 0.384 | 0 | 1,680 | 42 | 54, 75 |
+| light | `elastic` | 2/2 | 48 / 0 | **2.79**, 0.30 | 0.488, 0.480 | 133 | 3,556-3,558 | 44 | 90, 90 |
+| saturated | `floor` | 2/2 | 39 / 9 | 0.06, 0.05 | 0.884, 0.881 | 0 | 2,200 | 43 | 57, 56 |
+| saturated | `elastic` | **1/2** | 39 / 9 | **0.81**, 0.05 | **1.000**, 0.999 | 148 | 2,936-2,937 | 44 | 83, 87 |
+
+- **Admissions and qualities equal the offline replay** in every run (48/0 and 39/9; 0.06, 2.79 and 0.81 dB). With upgrades the light scenario's users average 21.29 dB against 18.56 at their floors, and every user's time-weighted quality is at least 0.30 dB above its floor.
+- **Saturated `elastic` r1 fails**: its worst user's p95 is 1.000 s, just over the SLO; r2 passes at 0.999 s. The other six runs pass.
+- **Why the tail is long at a planned load <= 0.885.** Users join at whole seconds and every period (5/24 to 2 s) divides into whole or half seconds, so every release falls on one of two slots per second: 2,200 of 2,200 releases in saturated `floor` r1 fall at 0 or 12/24 s past the second, with up to 20 releases at one instant (9 in light `floor`). Twenty updates of 44 ms queue for 0.88 s, the worst p95 observed; 9 queue for 0.40 s against 0.38 observed. In G25 the phases were staggered evenly and the same load gave 0.10 s.
+- **The cost table is 9-10% optimistic under load**: median service is 41.7 ms in light `floor` and 43.7-44.2 ms in the other arms, against the table's 40.2 ms (G23, back to back), so a planned load of 0.885 is about 0.97 measured. The latency rises through the run in saturated `elastic` (mean 0.20 s at 20-50 s, 0.58-0.82 s at 100-130 s) as upgrades fill the budget.
+- Whole-GPU memory 3.6 GB in every run. `nvidia-smi` utilisation differed between identical light `floor` runs (54 and 75%, same 1,680 updates); the busy share from the logged service times is 0.41 (light `floor`) and 0.91 (light `elastic`).
+
+**Null.**
+`floor`: the same server and joins with upgrades off, so every user stays at its floor configuration (G25's `per-user` policy applied online), interleaved with `elastic` at every scenario and repeat.
+
+**Against the predictions registered in the runner header.**
+- P1 admissions as replayed (light 48/0, saturated 39/9) in every run: **holds**.
+- P2 every admitted user meets the SLO in every run, refuted if any `elastic` run fails: **refuted** (saturated `elastic` r1, worst p95 1.000 s; r2 0.999 s).
+- P3 mean above the floor: `floor` 0.04-0.10 dB, `elastic` light 2.5-3.0, saturated 0.6-1.0, refuted if light `elastic` < 0.5: **holds** (0.06; 2.79; 0.81).
+- P4 worst p95: `floor` 0.04-0.20 s, `elastic` 0.04-0.40 s (reported): **outside both ranges** (`floor` 0.38-0.88 s, `elastic` 0.48-1.00 s): the aligned releases above.
+- P5 mean light utilisation, `elastic` at least 15 points above `floor` (reported): **holds on the means** (90.0 against 64.7, +25); the r2 pair alone is +14.7.
+
+**Cost.**
+48 min wall clock for the 8 kept runs (11:22-12:10Z), including the seven contaminated attempts (3-4 min each) and the waits between them; the lab's own GPU, no charge.
+
+**What it overturns.**
+- Elastic upgrades give the quality the idle GPU was leaving unused (2.79 dB per user at light load) without changing who is admitted, but they take the latency headroom with them: at a planned load near 0.89, upgrades plus releases aligned on two slots per second leave no room, and one run of two missed the SLO.
+- A load bound alone does not bound latency once users choose their own start times: the floors-only arm at 0.885 planned load reached 0.88 s where G25, at the same load with phases staggered, reached 0.10 s. The server sets each user's period but not its phase.
+- Next, not tested here: give each newcomer the phase (first-release offset) that spreads releases across the period, and calibrate the cost table with the server's measured service instead of G23's back-to-back number.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
@@ -1814,3 +1875,5 @@ Step 1, 1 Hz:
 | Removing the host waits gives 1.02x at batch 4 (G13 title and table) | G17 | A rounding error: the ratio of the means is 1.0147, so 1.01x, as G13's "+1.5%" says. |
 | ViT-S depth moves <= 5% of DAVIS val windows' novel-frame PSNR down by more than 0.5 dB (G23 P3) | G23 | 6.8% (125 of 1,849) drop and 4.2% (77) gain; the mean change is -0.022 dB and ViT-B's share is 1.9%. |
 | Streaming every update in `q8` costs at most one user of capacity (G20 P5) | G20 | `off` 15, `q8` 13 (`fp16` and `fp32` 13 too): from N = 14 every streaming arm's service is 71 ms against 64-65, in every format, with 1.5-2.2 ms of it serialization. |
+| Every admitted user meets the 1 s SLO while elastic upgrades re-plan configurations at every join and leave (G27 P2) | G27 | Saturated `elastic` r1 failed at 1.000 s (r2 0.999 s): releases aligned on two slots per second, and measured service 9-10% above the table. |
+| Worst p95 with re-planning at every join and leave: 0.04-0.20 s at the floors, 0.04-0.40 s with upgrades (G27 P4) | G27 | 0.38-0.88 s and 0.48-1.00 s: up to 20 releases at one instant, since joins at whole seconds and harmonic periods align every user's phase. |
