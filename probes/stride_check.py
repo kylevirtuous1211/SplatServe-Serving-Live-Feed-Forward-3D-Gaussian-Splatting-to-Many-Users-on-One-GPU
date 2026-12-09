@@ -11,11 +11,15 @@ Simulated cases:
      another waits.
   3. A user idle for a while gets no credit: once it releases again it is served within one round, and in the
      next 100 services it gets no more than its weighted share plus one.
+  4. Rank breaks no tie: G32's tiers (18 users at 1 Hz on a batch-1 server of 15.7 updates/s, 6 at weight 4) give
+     each weight class the same served count and mean wait (within 2% and 5%) whether the weight-4 users are ranks 0-5 or 12-17.
+  5. --weights takes only numbers in [0.1, 100]: inf, nan, 0, 200 and a non-number are refused.
 """
-import json, sys
+import contextlib, io, json, sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench"))
+import capacity
 from capacity import Stride
 
 
@@ -24,7 +28,7 @@ def simulate(weights, steps, idle=None):
     stride, order = Stride(weights), []
     for step in range(steps):
         released = [rank for rank in range(len(weights)) if not (idle and rank == idle[0] and idle[1] <= step < idle[2])]
-        rank = stride.order(released)[0]
+        rank = stride.order(released, lambda rank: 0.0)[0]  # every update released at once
         stride.served(rank)
         order.append(rank)
     return order
@@ -44,6 +48,50 @@ def check_simulated():
     share = 100 * weights[11] / sum(weights)
     assert after[:100].count(11) <= share + 1, ("burst after idling", after[:100].count(11), share)
     print("stride simulated cases OK")
+
+
+def tiers(weights, period=1.0, service=1 / 15.7, duration=60.0):
+    """capacity.serve's batch-1 loop with a fixed service time: per weight, (served, mean wait from release)."""
+    n = len(weights)
+    origin = [rank / n * period for rank in range(n)]
+    done, now, stride, waits = [0] * n, 0.0, Stride(weights), {weight: [] for weight in weights}
+
+    def release(rank):
+        return origin[rank] + done[rank] * period
+
+    while True:
+        active = [rank for rank in range(n) if max(release(rank), now) - origin[rank] < duration]
+        if not active:
+            return {weight: (len(wait), sum(wait) / len(wait)) for weight, wait in waits.items()}
+        released = [rank for rank in active if release(rank) <= now]
+        if not released:
+            now = min(release(rank) for rank in active)
+            continue
+        rank = stride.order(released, release)[0]
+        waits[weights[rank]].append(now - release(rank))
+        stride.served(rank)
+        done[rank] += 1
+        now += service
+
+
+def check_ties():
+    low, high = tiers([4.0] * 6 + [1.0] * 12), tiers([1.0] * 12 + [4.0] * 6)
+    for weight in (4.0, 1.0):
+        assert abs(low[weight][0] - high[weight][0]) <= 0.02 * low[weight][0], ("served", weight, low, high)
+        assert abs(low[weight][1] - high[weight][1]) <= 0.05 * high[weight][1], ("mean wait", weight, low, high)
+    print(f"ties by release, not rank: weight 4 waits {low[4.0][1]:.3f} s as ranks 0-5, {high[4.0][1]:.3f} s as 12-17")
+
+
+def check_weights_flag():
+    for bad in ("inf", "nan", "0", "200", "x"):
+        sys.argv = ["capacity.py", "sweep", "--model", "streamsplat", "--batch", "1", "--n", "2", "--policy", "wfq",
+                    "--weights", f"1,{bad}"]
+        error = io.StringIO()
+        with contextlib.redirect_stderr(error), contextlib.suppress(SystemExit):
+            capacity.main()
+        assert "--weights needs" in error.getvalue(), (bad, error.getvalue())
+    assert all(capacity.weight_ok(weight) for weight in ("0.1", "1", "4", "100"))
+    print("--weights refuses inf, nan, 0, 200 and x")
 
 
 def check_run(run):
@@ -74,4 +122,6 @@ if __name__ == "__main__":
             print(f"{path} served / weighted share {low:.3f} {high:.3f}")
     else:
         check_simulated()
+        check_ties()
+        check_weights_flag()
         print("STRIDE_OK")

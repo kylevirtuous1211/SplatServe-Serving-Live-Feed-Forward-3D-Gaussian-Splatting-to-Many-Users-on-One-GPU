@@ -156,7 +156,7 @@ class Server:
                     self.cond.wait()
                 ranks = sorted(self.jobs)
                 if self.stride:
-                    rank = self.stride.order(ranks)[0]
+                    rank = self.stride.order(ranks, lambda rank: self.jobs[rank][2])[0]
                 else:  # round-robin: the first rank after the last one served (G21)
                     rank = min(ranks, key=lambda r: (r - self.last_served - 1) % self.args.max_users)
                 user, keyframe, release, frame = self.jobs.pop(rank)

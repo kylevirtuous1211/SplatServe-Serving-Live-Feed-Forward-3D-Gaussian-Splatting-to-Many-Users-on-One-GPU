@@ -486,24 +486,36 @@ def order_pending(pending, release, policy, last_served, n):
 
 class Stride:
     """G32's --policy wfq: weighted fair sharing by stride scheduling (Waldspurger and Weihl 1995; Linux CFS's
-    vruntime is the same idea). Each user has a pass; a step takes the released user with the lowest pass, and
-    serving a user advances its pass by 1 / weight, so backlogged users are served in proportion to their weights.
-    A user whose updates were all served and who releases again starts from the pass of the last update served,
-    so being idle earns no credit for a later burst."""
+    vruntime is the same idea). Each user has a pass; a step takes the released user with the lowest pass, the one
+    with the oldest release on a tie, and serving a user advances its pass by 1 / weight, so backlogged users are
+    served in proportion to their weights. A user whose updates were all served and who releases again starts from
+    the pass of the last update served, so being idle earns no credit for a later burst."""
 
     def __init__(self, weights):
         self.weights, self.passes, self.virtual, self.waiting = weights, [0.0] * len(weights), 0.0, set()
 
-    def order(self, released):
+    def order(self, released, release):
+        """released: the ranks with an update waiting; release(rank): when its oldest waiting update was released."""
         for rank in released:
             if rank not in self.waiting:
                 self.passes[rank] = max(self.passes[rank], self.virtual)
         self.waiting = set(released)
-        return sorted(released, key=lambda rank: (self.passes[rank], rank))
+        return sorted(released, key=lambda rank: (self.passes[rank], release(rank), rank))
 
     def served(self, rank):
         self.virtual = self.passes[rank]
         self.passes[rank] += 1 / self.weights[rank]
+
+
+WEIGHT_MIN, WEIGHT_MAX = 0.1, 100.0
+
+
+def weight_ok(text):
+    """A G32 weight is a number in [0.1, 100]: an inf weight never advances its user's pass, 0 cannot divide it."""
+    try:
+        return WEIGHT_MIN <= float(text) <= WEIGHT_MAX  # false for nan
+    except ValueError:
+        return False
 
 
 def user_weights(args):
@@ -601,7 +613,7 @@ def serve(args):
                     active.discard(rank)
                     emit(rank, event="rejected", join=origin[rank], rate=rate, admitted=len(admitted))
             released = [rank for rank in active if release(rank) <= now]
-            pending = (stride.order(released) if stride else order_pending(released, release, policy, last_served, args.n))[:args.batch]
+            pending = (stride.order(released, release) if stride else order_pending(released, release, policy, last_served, args.n))[:args.batch]
             if not pending:
                 if active:
                     time.sleep(max(0.0, min(release(rank) for rank in active) - time.time()))
@@ -1191,8 +1203,8 @@ def main():
                               and all(share.isdigit() and 1 <= int(share) <= 100 for share in args.sm_share.split(","))):
         parser.error("--sm-share needs --mps, --batch and one percentage (1-100) per server")
     if args.weights and not (args.policy == "wfq" and len(args.weights.split(",")) == args.n
-                             and all(float(weight) > 0 for weight in args.weights.split(","))):
-        parser.error("--weights needs --policy wfq and one positive weight per user")
+                             and all(weight_ok(weight) for weight in args.weights.split(","))):
+        parser.error("--weights needs --policy wfq and one weight in [0.1, 100] per user")
     if args.heavy_period and args.plan:
         parser.error("--heavy-period does not work with --plan")
     if args.heavy_period and (args.admission or args.latest_wins):
