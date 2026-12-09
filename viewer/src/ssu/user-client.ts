@@ -1,6 +1,6 @@
 // The user's page (user.html, G28): one browser = one user of the server, as issue #20 defines.
 //
-//   1. Connect to ws://<server>/user. The server admits (event "admitted") or refuses (close 4001).
+//   1. Connect to ws://<server>/user. The server admits (event "admitted") or refuses (close 4001; 4002 bad weight).
 //   2. On "capture" take one frame from the camera (or a test pattern), crop the middle to
 //      512 x 288, and upload it as a JPEG binary frame.
 //   3. Each SSU1 binary frame is a reconstruction result: hand it to the viewer iframe
@@ -126,7 +126,7 @@ function setConn(text: string, cls: '' | 'live' | 'wait' | 'bad') {
     $('conn').className = `chip ${cls}`;
 }
 
-const CLOSE_TEXT: Record<number, string> = { 1000: '已結束', 1011: 'server 出錯', 4001: 'server 已滿，被拒絕', 1006: '連線中斷' };
+const CLOSE_TEXT: Record<number, string> = { 1000: '已結束', 1011: 'server 出錯', 4001: 'server 已滿，被拒絕', 4002: 'weight 無效，被拒絕', 1006: '連線中斷' };
 
 function connect() {
     if (ws) return;
@@ -159,7 +159,8 @@ function connect() {
         setConn(CLOSE_TEXT[e.code] ?? `已關閉（${e.code}）`, e.code === 1000 ? '' : 'bad');
         ws = null;
         $('connect').textContent = '連線';
-        if (MEASURE && phase !== 'done') setTimeout(connect, 2000);   // the server may not be up yet
+        // the server may not be up yet; a refusal (4001 full, 4002 bad weight) would only repeat
+        if (MEASURE && phase !== 'done' && e.code !== 4001 && e.code !== 4002) setTimeout(connect, 2000);
     };
 }
 
