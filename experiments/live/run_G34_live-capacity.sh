@@ -35,7 +35,7 @@
 # both repeats, every admitted user met the SLO, worst p95 0.45 s, median e2e p50 115 ms.
 # Frozen while this runs: bench/live_server.py, bench/live.sh, probes/live_client.py and this file.
 #
-# Registered in plan mode (estimates):
+# Registered in plan mode, approved 2026-12-09 (estimates):
 #   P1 step 1 capacity 21-24. Refuted below 19 or above 25.
 #   P2 step 1, at the largest N both repeats pass: worst e2e p95 0.2-1.0 s; at N = 18 median e2e 50-200 ms.
 #   P3 step 2: 19-24 of the 30 users admitted, and every admitted user meets the SLO. Refuted if any admitted user
