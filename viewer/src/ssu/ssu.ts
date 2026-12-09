@@ -125,7 +125,7 @@ export const STREAMSPLAT_IMAGE = { width: 512, height: 288 };
 export const ASPECT = STREAMSPLAT_IMAGE.width / STREAMSPLAT_IMAGE.height;
 export const DIST = 1 / Math.tan((45 / 180) * Math.PI / 2);   // 2.414: z = +-1 at the top and bottom edges
 export const DEPTH_SQUASH = 0.01;
-const SH_C0 = 0.28209479177387814;
+export const SH_C0 = 0.28209479177387814;
 export const GS_STRIDE = 10;   // WebSplatter: x, y, z, opacity, cov xx, xy, xz, yy, yz, zz
 export const SH_STRIDE = 3;    // SH degree 0: the DC term per colour channel
 

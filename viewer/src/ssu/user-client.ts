@@ -12,7 +12,7 @@
 // weight=<n> for the live server's weighted sharing (#28).
 import { sparkline, HISTORY } from './sparkline';
 import type { SsuStats } from './ssu-apply';
-import { measureConfig, environment, clearStats, snapshotStats, banner, report, guardVisibility, INTERRUPTED_TEXT } from './measure';
+import { measureConfig, environment, clearStats, snapshotStats, banner, report, guardVisibility, INTERRUPTED_TEXT, viewerQuery } from './measure';
 
 const params = new URLSearchParams(window.location.search);
 const SERVER = (params.get('server') ?? 'ws://localhost:8765').replace(/\/$/, '');
@@ -102,6 +102,7 @@ function captureJpeg(): Promise<Blob> {
 // The viewer iframe: send results without copying (transfer), keep only the newest while it loads
 // ------------------------------------------------------------------------------------------------
 const viewer = $('viewer') as HTMLIFrameElement;
+viewer.src = `./?model_url=stream.ssu&ssu_external=1&ssu_label=0${viewerQuery(params)}`;
 let viewerReady = false;
 let waiting: ArrayBuffer | null = null;
 

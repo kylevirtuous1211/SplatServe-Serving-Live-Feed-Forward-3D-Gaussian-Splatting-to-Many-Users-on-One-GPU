@@ -6,6 +6,12 @@
 // measurement hook, not part of #20's protocol) and shows that it is done.
 import type { SsuStats } from './ssu-apply';
 
+// Viewer parameters a page passes on to the viewer iframes it embeds (G33: GPU path, replay, GPU timing).
+export const VIEWER_PARAMS = ['ssu_gpu', 'ssu_interp', 'ssu_replay_ms', 'gpu_timing'];
+export function viewerQuery(params: URLSearchParams): string {
+    return VIEWER_PARAMS.filter((k) => params.has(k)).map((k) => `&${k}=${encodeURIComponent(params.get(k)!)}`).join('');
+}
+
 export interface MeasureConfig { seconds: number; warmup: number; arm: string; run: number; metricsUrl: string; }
 
 export function measureConfig(params: URLSearchParams, server: string): MeasureConfig | null {
@@ -40,10 +46,15 @@ export function clearStats(stats: SsuStats) {
     stats.cpuMs.length = 0;
     stats.gpuDoneMs.length = 0;
     stats.frameMs.length = 0;
+    for (const xs of Object.values(stats.gpu)) xs.length = 0;
 }
 
 export function snapshotStats(stats: SsuStats) {
-    return { user: stats.user, applied: stats.applied, applyCpuMs: [...stats.cpuMs], applyGpuDoneMs: [...stats.gpuDoneMs], frameMs: [...stats.frameMs] };
+    return {
+        user: stats.user, applied: stats.applied, path: stats.path, interp: stats.interp, check: stats.check,
+        applyCpuMs: [...stats.cpuMs], applyGpuDoneMs: [...stats.gpuDoneMs], frameMs: [...stats.frameMs],
+        gpuMs: Object.fromEntries(Object.entries(stats.gpu).map(([k, v]) => [k, [...v]])),
+    };
 }
 
 // A small card in the corner that says what the measurement is doing.
@@ -71,6 +82,8 @@ export async function report(cfg: MeasureConfig, payload: object): Promise<void>
     // text/plain keeps this a simple cross-origin request (no preflight); the server answers with CORS headers.
     const r = await fetch(cfg.metricsUrl, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: JSON.stringify(payload) });
     if (!r.ok) throw new Error(`${cfg.metricsUrl}: ${r.status}`);
+    // Tell bench.html (when it runs this page) to load the next one.
+    if (window.parent !== window) window.parent.postMessage({ type: 'measure-done', arm: cfg.arm, run: cfg.run }, window.location.origin);
 }
 
 // Browsers stop drawing a page nobody can see: a hidden tab, a minimised window, or (Chrome on Windows) a window

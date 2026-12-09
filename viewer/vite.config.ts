@@ -20,6 +20,7 @@ export default {
         main: resolve(__dirname, 'index.html'),
         user: resolve(__dirname, 'user.html'),
         monitor: resolve(__dirname, 'monitor.html'),
+        bench: resolve(__dirname, 'bench.html'),   // G33: runs measurement pages unattended
       },
     },
   },

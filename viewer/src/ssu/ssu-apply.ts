@@ -1,38 +1,63 @@
 // Applying one SSU1 update to the buffers the renderer draws from, shared by the replay player
 // (ssu-player.ts) and the external mode (ssu-external.ts). Every update has the same number of
-// Gaussians, so the GPU buffers made by ssu-loader.ts are overwritten with writeBuffer, never
-// reallocated. Timings and the frame rate go to window.__ssu for the pages that embed the viewer.
+// Gaussians, so the GPU buffers made by ssu-loader.ts are overwritten, never reallocated.
+// Timings and the frame rate go to window.__ssu for the pages that embed the viewer.
+//
+// Two paths (G33):
+//   CPU (default, G28): parse and evaluate in JavaScript (evaluateAt), then writeBuffer the result.
+//   GPU (ssu_gpu=1):    copy the raw payload to the GPU and evaluate there (ssu-gpu.ts).
+// With the GPU path, ssu_interp=replay re-evaluates every frame at t = (now - arrival) / period,
+// clamped to 1, so the motion from the older keyframe to the newer one plays over one period
+// (ssu_replay_ms, default 1000) instead of the picture jumping once per update.
+// gpu_timing=1 (with timestamp-query) collects the renderer's per-stage GPU time every 2 s.
 import type { PLYObject } from '../ply-loader';
+import type { GaussianRenderer } from '../gaussian-renderer';
 import { parseSsu, evaluateAt, type Evaluated, type EvaluateOptions } from './ssu';
+import { GpuEvaluator, type CheckResult } from './ssu-gpu';
+
+export interface GpuStageMs { cull: number[]; preprocess: number[]; sort: number[]; render: number[]; eval: number[]; }
 
 export interface SsuStats {
     user: number;
     keyframe: number;      // keyframe of the update on screen
     applied: number;
-    // per applied update, ms: parse + evaluate on the CPU, then until the GPU finished the copy
+    path: 'cpu' | 'gpu';
+    interp: 'none' | 'replay';
+    // per applied update, ms: the CPU part (CPU path: parse + evaluate + queue the copy; GPU path: read the
+    // header + queue the payload copy and the evaluation), then until the GPU finished it
     cpuMs: number[];
     gpuDoneMs: number[];
     fps: number;           // animation frames in the last full second (the renderer draws one per frame)
     frameMs: number[];     // time between consecutive animation frames, ms (G28: frame time p50 / p99)
+    gpu: GpuStageMs;       // per frame, from GPU timestamps (gpu_timing=1); eval 0 when it did not run
+    check: CheckResult | null;   // G33 bug check: GPU against CPU evaluation of the first update
 }
 
 export interface Applied { user: number; keyframe: number; cpuMs: number; gpuDoneMs: number; }
 
-const KEEP = 20000;   // samples kept per series: 70 s at up to 240 Hz, for G28's measurement windows
+export interface ApplierContext { renderer?: GaussianRenderer | null; params?: URLSearchParams; }
 
-export function createApplier(device: GPUDevice, pc: PLYObject, opts: { t: number } & EvaluateOptions) {
-    const stats: SsuStats = { user: -1, keyframe: -1, applied: 0, cpuMs: [], gpuDoneMs: [], fps: 0, frameMs: [] };
+const KEEP = 20000;   // samples kept per series: 70 s at up to 240 Hz, for the measurement windows
+
+export function createApplier(device: GPUDevice, pc: PLYObject, opts: { t: number } & EvaluateOptions, ctx: ApplierContext = {}) {
+    const params = ctx.params ?? new URLSearchParams();
+    const gpuPath = params.get('ssu_gpu') === '1';
+    const replay = gpuPath && params.get('ssu_interp') === 'replay';
+    const replayMs = parseFloat(params.get('ssu_replay_ms') ?? '1000');
+    const stats: SsuStats = {
+        user: -1, keyframe: -1, applied: 0, path: gpuPath ? 'gpu' : 'cpu', interp: replay ? 'replay' : 'none',
+        cpuMs: [], gpuDoneMs: [], fps: 0, frameMs: [],
+        gpu: { cull: [], preprocess: [], sort: [], render: [], eval: [] }, check: null,
+    };
     (window as any).__ssu = stats;
+    const push = (xs: number[], v: number) => { xs.push(v); if (xs.length > KEEP) xs.shift(); };
 
     // Count animation frames per second and keep each frame's interval; the renderer submits one
     // frame per requestAnimationFrame, so these are the renderer's frames.
     let frames = 0, since = performance.now(), last = -1;
     const countFrame = (now: number) => {
         frames++;
-        if (last >= 0) {
-            stats.frameMs.push(now - last);
-            if (stats.frameMs.length > KEEP) stats.frameMs.shift();
-        }
+        if (last >= 0) push(stats.frameMs, now - last);
         last = now;
         if (now - since >= 1000) {
             stats.fps = Math.round((frames * 1000) / (now - since));
@@ -43,28 +68,67 @@ export function createApplier(device: GPUDevice, pc: PLYObject, opts: { t: numbe
     };
     requestAnimationFrame(countFrame);
 
-    let scratch: Evaluated | undefined;
+    // GPU stage times: the renderer keeps 200 frames of timestamps, so read them every 2 s.
+    const renderer = ctx.renderer;
+    if (renderer && params.get('gpu_timing') === '1' && device.features.has('timestamp-query')) {
+        let reading = false;
+        setInterval(async () => {
+            if (reading) return;
+            reading = true;
+            try {
+                const b = await renderer.readBreakdown();
+                b.cull_ms.forEach((v, i) => {
+                    push(stats.gpu.cull, v); push(stats.gpu.preprocess, b.preprocess_ms[i]);
+                    push(stats.gpu.sort, b.sort_ms[i]); push(stats.gpu.render, b.render_ms[i]); push(stats.gpu.eval, b.pre_frame_ms[i]);
+                });
+            } finally { reading = false; }
+        }, 2000);
+    }
 
-    // Parse, evaluate and upload one update; resolves when the GPU has finished the copy.
+    let scratch: Evaluated | undefined;
+    const evaluator = gpuPath ? new GpuEvaluator(device, pc, opts) : null;
+    let arrival = 0;
+    if (evaluator && replay && renderer) {
+        renderer.pre_frame = (encoder, timestampWrites) => {
+            if (arrival === 0) return false;
+            const t = Math.min(1, (performance.now() - arrival) / replayMs);
+            evaluator.encode(encoder, t, timestampWrites);
+            return true;
+        };
+    }
+
+    // Apply one update; resolves when the GPU has finished it.
     async function apply(buffer: ArrayBuffer): Promise<Applied> {
-        const a = performance.now();
-        const u = parseSsu(buffer);
-        if (u.header.count !== pc.num_points) {
-            throw new Error(`update has ${u.header.count} Gaussians, the buffers hold ${pc.num_points}`);
+        if (evaluator && !stats.check) {   // first update: the bug check, outside the timed part
+            stats.check = await evaluator.selfCheck(buffer, opts.t);
+            console.log(`[ssu] GPU evaluation against CPU: max normalised error ${stats.check.maxErr.toExponential(2)} (component ${stats.check.component})`);
         }
-        scratch = evaluateAt(u, opts.t, opts, scratch);
-        device.queue.writeBuffer(pc.gaussian_3d_buffer, 0, scratch.gaussian);
-        device.queue.writeBuffer(pc.sh_buffer, 0, scratch.sh);
+        const a = performance.now();
+        let user: number, keyframe: number;
+        if (evaluator) {
+            const h = evaluator.upload(buffer);
+            user = h.user; keyframe = h.keyframe;
+            if (replay) { arrival = performance.now(); evaluator.evaluateNow(0); }   // the first frame shows t = 0
+            else evaluator.evaluateNow(opts.t);
+        } else {
+            const u = parseSsu(buffer);
+            if (u.header.count !== pc.num_points) {
+                throw new Error(`update has ${u.header.count} Gaussians, the buffers hold ${pc.num_points}`);
+            }
+            scratch = evaluateAt(u, opts.t, opts, scratch);
+            device.queue.writeBuffer(pc.gaussian_3d_buffer, 0, scratch.gaussian);
+            device.queue.writeBuffer(pc.sh_buffer, 0, scratch.sh);
+            user = u.header.user; keyframe = u.header.keyframe;
+        }
         const b = performance.now();
         await device.queue.onSubmittedWorkDone();
         const c = performance.now();
-        stats.user = u.header.user;
-        stats.keyframe = u.header.keyframe;
+        stats.user = user;
+        stats.keyframe = keyframe;
         stats.applied++;
-        stats.cpuMs.push(b - a);
-        stats.gpuDoneMs.push(c - a);
-        if (stats.cpuMs.length > KEEP) { stats.cpuMs.shift(); stats.gpuDoneMs.shift(); }
-        return { user: u.header.user, keyframe: u.header.keyframe, cpuMs: b - a, gpuDoneMs: c - a };
+        push(stats.cpuMs, b - a);
+        push(stats.gpuDoneMs, c - a);
+        return { user, keyframe, cpuMs: b - a, gpuDoneMs: c - a };
     }
 
     return { apply, stats };

@@ -7,7 +7,7 @@
 // measure=<s> with expect=<n> for G28's measurement: starts once n pictures are drawn (measure.ts).
 import { sparkline, HISTORY, type Spark } from './sparkline';
 import type { SsuStats } from './ssu-apply';
-import { measureConfig, environment, clearStats, snapshotStats, banner, report, guardVisibility, INTERRUPTED_TEXT } from './measure';
+import { measureConfig, environment, clearStats, snapshotStats, banner, report, guardVisibility, INTERRUPTED_TEXT, viewerQuery } from './measure';
 
 const params = new URLSearchParams(window.location.search);
 const SERVER = (params.get('server') ?? 'ws://localhost:8765').replace(/\/$/, '');
@@ -79,7 +79,7 @@ function addUser(s: { rank: number; join: number; period: number; quality: numbe
             <span class="swatch" style="background:${colour(r)}"></span><span class="name">user ${r}</span>
             <span class="metrics"><span>keyframe <b data-k="kf">–</b></span><span>端到端 <b data-k="e2e">–</b> ms</span><span><b data-k="fps">–</b> fps</span></span>
           </div>
-          <div class="view${PREVIEW ? '' : ' nopreview'}">${PREVIEW ? `<iframe title="user ${r}" src="./?model_url=stream.ssu&ssu_external=1&ssu_label=0"></iframe>` : ''}</div>`;
+          <div class="view${PREVIEW ? '' : ' nopreview'}">${PREVIEW ? `<iframe title="user ${r}" src="./?model_url=stream.ssu&ssu_external=1&ssu_label=0${viewerQuery(params)}"></iframe>` : ''}</div>`;
         insertSorted($('grid'), panel, r);
         u.panel = panel;
         u.frame = panel.querySelector('iframe') ?? undefined;
