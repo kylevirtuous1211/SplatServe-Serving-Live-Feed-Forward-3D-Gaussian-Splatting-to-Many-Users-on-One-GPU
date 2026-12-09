@@ -8,7 +8,9 @@ upgrades and once without. Checks:
   - a user served before a configuration change takes its next release no earlier than the change;
   - without upgrades every admitted user keeps its floor configuration;
   - with users leaving 3 s after joining: no release after a user leaves, and every user's sequence of
-    configurations equals the allocator's replayed over the same joins and leaves.
+    configurations equals the allocator's replayed over the same joins and leaves;
+  - with an update 8x slower than the cells say (a backlog at every leave) and no upgrades: every release before a
+    user's leave is logged once, served or dropped.
 Prints ELASTIC_OK. Usage (in the StreamSplat image, no --gpus): python probes/elastic_check.py"""
 import argparse, json, sys, tempfile, time
 from pathlib import Path
@@ -24,9 +26,9 @@ CELLS = [{"model": "vits", "gap": gap, "period": gap / 24, "service": SERVICE, "
 FLOORS = [(20.7, 18.1, 16.7)[rank % 3] for rank in range(N)]
 
 
-def fake_server(args):
+def fake_server(args, slow=1.0):
     def step(ranks):
-        time.sleep(SERVICE * len(ranks))
+        time.sleep(SERVICE * slow * len(ranks))
         return {"gaussians": 0, "service_depth": 0.0}, None
     step.skip = lambda rank, count: None
     return step, 0
@@ -41,7 +43,7 @@ def no_backfill(rows):
             assert later[0]["release"] >= change["at"] - 1e-6, (change, later[0])
 
 
-def run(upgrade, lifetime=0.0):
+def run(upgrade, lifetime=0.0, slow=1.0):
     out = Path(tempfile.mkdtemp())
     (out / "cells.json").write_text(json.dumps(CELLS))
     (out / "floors.json").write_text(json.dumps(FLOORS))
@@ -49,8 +51,8 @@ def run(upgrade, lifetime=0.0):
                               elastic=str(out / "cells.json"), floors=str(out / "floors.json"), join_every=JOIN,
                               upgrade=upgrade, depth_model="vits", lifetime=lifetime, phase=False,
                               join_jitter=0.0, join_seed=0)
-    capacity.setup_streamsplat_server = fake_server
-    (out / "go").write_text(repr(time.time() + 0.5))
+    capacity.setup_streamsplat_server = lambda args: fake_server(args, slow)
+    (out / "go").write_text(repr(time.time() + 0.5 + (N + 1) * SERVICE * slow))  # after the N + 1 warm-up steps
     capacity.serve_elastic(args)
     return {rank: [json.loads(line) for line in (out / f"user{rank}.jsonl").read_text().splitlines()] for rank in range(N)}
 
@@ -109,4 +111,17 @@ for rank in range(N):
     assert (left is not None) == (rank * JOIN + LIFE < DURATION), (rank, left)
     assert left is None or all(row["release"] < left for row in updates), (rank, left)
 print(f"lifetime {LIFE} s: users left before the end as scheduled, configurations follow the allocator through {len(events)} events")
+rows, dropped = run(False, LIFE, slow=8.0), 0
+for rank in range(N):
+    joined = next(row["join"] for row in rows[rank] if row["event"] == "admitted")
+    period = next(row["period"] for row in rows[rank] if row["event"] == "config")
+    want, at = [], joined
+    while at < joined + LIFE:  # the server's own arithmetic: join, then + period
+        want.append(at)
+        at += period
+    handled = [row for row in rows[rank] if row["event"] in ("update", "drop")]
+    assert [(row["j"], row["release"]) for row in handled] == list(enumerate(want)), (rank, handled, want)
+    dropped += sum(row["event"] == "drop" for row in handled)
+assert dropped, "no release was waiting at a leave: the check cannot see one left unlogged"
+print(f"backlog at the leaves: every release before a leave served or dropped ({dropped} dropped)")
 print("ELASTIC_OK")

@@ -664,7 +664,7 @@ def serve_elastic(args):
     takes its next release in the coming period at the frame bench/allocator.py place() picks, where the other users'
     releases are fewest, and keeps that phase until its configuration changes again.
     Logs: admitted/rejected/left, config (gap, period, quality, load; with --phase the next release) at every change,
-    update as serve's. Batch 1."""
+    update as serve's, drop for each release still waiting when its user leaves. Batch 1."""
     import torch
     import allocator
     cells = {(cell["model"], cell["gap"]): cell for cell in json.loads(Path(args.elastic).read_text())}
@@ -703,6 +703,11 @@ def serve_elastic(args):
         events = sorted([(join[rank], 1, rank) for rank in range(args.n)]  # a leave only if it comes before the end
                         + [(leave[rank], 0, rank) for rank in range(args.n) if leave[rank] < end_time])
         admitted, config, next_release, last_release, count = set(), {}, {}, {}, {}
+
+        def after(rank, released):  # the release that follows released; with --phase, on the frame grid
+            following = released + cells[config[rank]]["period"]
+            return t0 + round((following - t0) * allocator.FPS) / allocator.FPS if args.phase else following
+
         while True:
             now = time.time()
             while events and events[0][0] <= now:
@@ -715,6 +720,9 @@ def serve_elastic(args):
                     emit(who, event="admitted" if accepted else "rejected", join=join[who], load=load)
                 elif who in admitted:
                     admitted.discard(who)  # no release from now on; what was served stays served
+                    while next_release[who] < leave[who]:  # released before the leave and never served
+                        emit(who, event="drop", j=count[who], release=next_release[who], at_leave=True)
+                        next_release[who], count[who] = after(who, next_release[who]), count[who] + 1
                     config.pop(who, None)
                     phases.pop(who, None)
                     accepted, plan, load = allocator.elastic(cells, floors, admitted, None, upgrade=args.upgrade)
@@ -753,9 +761,7 @@ def serve_elastic(args):
                  service=end - start, batch=1, gap=config[rank][1], peak_alloc=torch.cuda.max_memory_allocated(),
                  reserved=torch.cuda.memory_reserved(), **fields)
             last_release[rank], count[rank] = released, count[rank] + 1
-            next_release[rank] = released + cells[config[rank]]["period"]
-            if args.phase:  # stay on the grid
-                next_release[rank] = t0 + round((next_release[rank] - t0) * allocator.FPS) / allocator.FPS
+            next_release[rank] = after(rank, released)
     except (torch.cuda.OutOfMemoryError, RuntimeError) as error:
         if "out of memory" not in str(error).lower():
             raise
@@ -900,6 +906,7 @@ def summarise(run, args, procs, t_go):
                       # a dropped keyframe counts as handled (--latest-wins); a rejected user has no SLO
                       "meets_slo": None if rejected else proc.returncode == 0 and not oom
                                    and len(updates) + dropped >= expected and bool(slo_latency)
+                                   and not (elastic and dropped)  # G27: every release before its leave served
                                    and (not streamed or len(delivery) == len(updates))
                                    and percentile(slo_latency, .95) <= args.slo,
                       **({"delivered": len(delivery), "dlv_p50": percentile(delivery, .5), "dlv_p95": percentile(delivery, .95),
