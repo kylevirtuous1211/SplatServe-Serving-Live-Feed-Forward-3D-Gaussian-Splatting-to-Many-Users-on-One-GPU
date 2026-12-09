@@ -82,6 +82,8 @@ export async function report(cfg: MeasureConfig, payload: object): Promise<void>
     // text/plain keeps this a simple cross-origin request (no preflight); the server answers with CORS headers.
     const r = await fetch(cfg.metricsUrl, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: JSON.stringify(payload) });
     if (!r.ok) throw new Error(`${cfg.metricsUrl}: ${r.status}`);
+    // Tell bench.html (when it runs this page) to load the next one.
+    if (window.parent !== window) window.parent.postMessage({ type: 'measure-done', arm: cfg.arm, run: cfg.run }, window.location.origin);
 }
 
 // Browsers stop drawing a page nobody can see: a hidden tab, a minimised window, or (Chrome on Windows) a window
