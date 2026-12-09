@@ -8,9 +8,10 @@ or (--batch, streamsplat only) all N users served by one process that batches th
   server : streamsplat with one model for --n users on the same release schedules as user; each step takes the
            pending updates (at most one per user), oldest release first (--policy fifo) or round-robin over the
            users (--policy rr), up to --batch, and runs them as one batch. --heavy-period gives rank 0 its own period.
-  sweep  : wait until the 1-minute load average is below $LOAD_MAX (default 8), refuse to run unless the GPU is
-           free, optionally start a user-level MPS daemon, spawn --n users (or one server), sample nvidia-smi every
-           0.5 s, then write summary.json (with /proc/loadavg at go and at the end) into a fresh --run-dir.
+  sweep  : wait until the 1-minute load average is below $LOAD_MAX (default 8; exit 1 after $LOAD_WAIT_S, default
+           3600 s), refuse to run unless the GPU is free, optionally start a user-level MPS daemon, spawn --n users
+           (or one server), sample nvidia-smi every 0.5 s, then write summary.json (with /proc/loadavg before any
+           container, at go and at the end) into a fresh --run-dir.
 
 The sweep itself only needs the stdlib. anysplat users run on the host with ENV_PY; each streamsplat user is
 its own container from STREAMSPLAT_IMAGE (--pid=host, so nvidia-smi on the host sees the user's own PID).
@@ -981,10 +982,16 @@ def sweep(args):
     run = Path(args.run_dir).resolve()
     if run.exists():
         sys.exit(f"{run} exists; every run gets a fresh directory")
-    load_max = float(os.environ.get("LOAD_MAX", 8))
+    load_max, load_wait = float(os.environ.get("LOAD_MAX", 8)), float(os.environ.get("LOAD_WAIT_S", 3600))
+    waited = time.time()
     while os.getloadavg()[0] >= load_max:  # G21's first attempt ran slow under other jobs' CPU load
-        print(f"1-minute load average {os.getloadavg()[0]:.1f}, waiting for it to fall below {load_max}", flush=True)
+        if time.time() - waited > load_wait:
+            sys.exit(f"the 1-minute load average stayed at or above LOAD_MAX={load_max} for LOAD_WAIT_S={load_wait:.0f} s:"
+                     " not measuring")
+        print(f"1-minute load average {os.getloadavg()[0]:.1f}, waiting for it to fall below {load_max} "
+              f"({time.time() - waited:.0f} of {load_wait:.0f} s)", file=sys.stderr, flush=True)
         time.sleep(10)
+    loadavg = {"pre": Path("/proc/loadavg").read_text().strip()}
     busy = smi("--query-compute-apps=pid,process_name,used_memory")
     if busy:
         sys.exit(f"GPU not free, refusing to measure:\n{busy}")
@@ -1065,7 +1072,7 @@ def sweep(args):
             time.sleep(0.2)
         t_go = time.time() + 1.0
         Path(run, "go").write_text(repr(t_go))
-        loadavg = {"go": Path("/proc/loadavg").read_text().strip()}
+        loadavg["go"] = Path("/proc/loadavg").read_text().strip()
         for proc in procs:
             proc.wait()
     finally:
