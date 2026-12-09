@@ -13,7 +13,7 @@ or (--batch, streamsplat only) all N users served by one process that batches th
 The sweep itself only needs the stdlib. anysplat users run on the host with ENV_PY; each streamsplat user is
 its own container from STREAMSPLAT_IMAGE (--pid=host, so nvidia-smi on the host sees the user's own PID).
 """
-import argparse, hashlib, json, math, os, shutil, subprocess, sys, tempfile, threading, time
+import argparse, hashlib, json, math, os, random, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 HOME = Path.home()
@@ -528,7 +528,12 @@ def serve_elastic(args):
     rejects the newcomer (every admitted user at its floor configuration must fit 0.89 GPU s per s), and at each join
     and leave, unless --no-upgrade, spends the rest of the budget raising configurations; a user whose configuration
     changes keeps its last release and takes the new period from it.
-    Logs: admitted/rejected/left, config (gap, period, quality, load) at every change, update as serve's. Batch 1."""
+    --join-jitter J (G29): user r joins at go + r * --join-every + U(0, J), seeded by --join-seed.
+    --phase (G29): releases fall on the frame grid (go + m / 24 s); a newcomer, or a user whose configuration changes,
+    takes its next release in the coming period at the frame bench/allocator.py place() picks, where the other users'
+    releases are fewest, and keeps that phase until its configuration changes again.
+    Logs: admitted/rejected/left, config (gap, period, quality, load; with --phase the next release) at every change,
+    update as serve's. Batch 1."""
     import torch
     import allocator
     cells = {(cell["model"], cell["gap"]): cell for cell in json.loads(Path(args.elastic).read_text())}
@@ -550,13 +555,18 @@ def serve_elastic(args):
         torch.cuda.reset_peak_memory_stats()
         for rank in range(args.n):
             emit(rank, event="ready", weight_bytes=weight_bytes, reserved=torch.cuda.memory_reserved(), elastic=True,
-                 upgrade=args.upgrade, floor=floors[rank], depth_model=args.depth_model, python_optimize=not __debug__)
+                 upgrade=args.upgrade, floor=floors[rank], depth_model=args.depth_model, phase=args.phase,
+                 join_jitter=args.join_jitter, python_optimize=not __debug__)
         Path(args.barrier, "ready.0").touch()
         go = Path(args.barrier, "go")
         while not go.exists():
             time.sleep(0.01)
         t0 = float(go.read_text())
-        join = [t0 + rank * args.join_every for rank in range(args.n)]
+        jitter = random.Random(args.join_seed)
+        join = [t0 + rank * args.join_every + jitter.uniform(0, args.join_jitter) for rank in range(args.n)]
+        horizon = allocator.hyperperiod(gap for _, gap in cells)
+        frame_of = lambda t: math.ceil((t - t0) * allocator.FPS - 1e-6)  # the first grid frame at or after t
+        phases = {}  # --phase: rank -> (gap, offset)
         end_time = t0 + args.duration
         leave = [min(join[rank] + args.lifetime, end_time) if args.lifetime else end_time for rank in range(args.n)]
         events = sorted([(join[rank], 1, rank) for rank in range(args.n)]  # a leave only if it comes before the end
@@ -575,6 +585,7 @@ def serve_elastic(args):
                 elif who in admitted:
                     admitted.discard(who)  # no release from now on; what was served stays served
                     config.pop(who, None)
+                    phases.pop(who, None)
                     accepted, plan, load = allocator.elastic(cells, floors, admitted, None, upgrade=args.upgrade)
                     emit(who, event="left", at=now, load=load)
                 else:
@@ -582,10 +593,18 @@ def serve_elastic(args):
                 for rank, key in sorted(plan.items()):
                     if config.get(rank) != key:
                         config[rank] = key
-                        if rank in last_release:
+                        if args.phase:
+                            phases.pop(rank, None)
+                            earliest = max(frame_of(now), frame_of(join[rank]),
+                                           frame_of(last_release[rank]) + 1 if rank in last_release else 0)
+                            first = allocator.place(phases, key[1], earliest, horizon)
+                            phases[rank] = (key[1], first % key[1])
+                            next_release[rank] = t0 + first / allocator.FPS
+                        elif rank in last_release:
                             next_release[rank] = last_release[rank] + cells[key]["period"]
                         emit(rank, event="config", at=now, gap=key[1], period=cells[key]["period"],
-                             quality=cells[key]["quality"], load=load)
+                             quality=cells[key]["quality"], load=load,
+                             **({"next_release": next_release[rank]} if args.phase else {}))
             active = [rank for rank in admitted if next_release[rank] < leave[rank]]
             if not active and not events:
                 break
@@ -604,6 +623,8 @@ def serve_elastic(args):
                  reserved=torch.cuda.memory_reserved(), **fields)
             last_release[rank], count[rank] = released, count[rank] + 1
             next_release[rank] = released + cells[config[rank]]["period"]
+            if args.phase:  # stay on the grid
+                next_release[rank] = t0 + round((next_release[rank] - t0) * allocator.FPS) / allocator.FPS
     except (torch.cuda.OutOfMemoryError, RuntimeError) as error:
         if "out of memory" not in str(error).lower():
             raise
@@ -773,7 +794,8 @@ def summarise(run, args, procs, t_go):
                 "admission": args.admission, "admission_margin": args.admission_margin, "latest_wins": args.latest_wins,
                 "stream": args.stream, "pinned_inputs": args.pinned_inputs, "depth_model": args.depth_model,
                 "servers": args.servers, "elastic": bool(args.elastic), "upgrade": args.upgrade,
-                "join_every": args.join_every, "lifetime": args.lifetime} if args.batch else {}),
+                "join_every": args.join_every, "lifetime": args.lifetime, "phase": args.phase,
+                "join_jitter": args.join_jitter, "join_seed": args.join_seed} if args.batch else {}),
             "slo": args.slo, "expected": max(expected_of), "rejected": sum(entry["rejected"] for entry in users),
             **({"plan": [{"depth_model": name, "period": period} for name, period in plan]} if getattr(args, "plan", None) else {}),
             "all_meet_slo": all(entry["meets_slo"] for entry in users if not entry["rejected"]), "users": users,
@@ -821,7 +843,9 @@ def sweep(args):
                  "--pinned-inputs" if args.pinned_inputs else "--no-pinned-inputs", "--depth-model", args.depth_model,
                  *(["--plan", args.plan] if args.plan else []), "--servers", args.servers,
                  *(["--elastic", args.elastic, "--floors", args.floors, "--join-every", args.join_every,
-                    "--upgrade" if args.upgrade else "--no-upgrade", "--lifetime", args.lifetime] if args.elastic else [])]
+                    "--upgrade" if args.upgrade else "--no-upgrade", "--lifetime", args.lifetime,
+                    "--phase" if args.phase else "--no-phase", "--join-jitter", args.join_jitter,
+                    "--join-seed", args.join_seed] if args.elastic else [])]
     workers = args.servers if args.batch else args.n  # G26: --servers server processes, or a process per user
     containers = [f"capacity-{os.getpid()}-{rank}" for rank in range(workers)] if args.model == "streamsplat" else []
 
@@ -940,6 +964,11 @@ def main():
     parser.add_argument("--lifetime", type=float, default=0.0, help="with --elastic: seconds a user stays; 0 = to the end")
     parser.add_argument("--upgrade", action=argparse.BooleanOptionalAction, default=True,
                         help="with --elastic: spend the budget left above the floors on higher keyframe rates")
+    parser.add_argument("--phase", action=argparse.BooleanOptionalAction, default=False,
+                        help="with --elastic: place each user's releases on the frame where the others' are fewest (G29)")
+    parser.add_argument("--join-jitter", type=float, default=0.0,
+                        help="with --elastic: add U(0, this) seconds to every join time (G29)")
+    parser.add_argument("--join-seed", type=int, default=0, help="with --join-jitter: the random seed")
     parser.add_argument("--servers", type=int, default=1,
                         help="with --batch: this many server processes, server i serving users rank % servers == i (G26)")
     parser.add_argument("--server-index", type=int, default=0)

@@ -37,7 +37,8 @@ def run(upgrade, lifetime=0.0):
     (out / "floors.json").write_text(json.dumps(FLOORS))
     args = argparse.Namespace(n=N, batch=1, warmup=1, period=1.0, duration=DURATION, max_updates=0, out=out, barrier=out,
                               elastic=str(out / "cells.json"), floors=str(out / "floors.json"), join_every=JOIN,
-                              upgrade=upgrade, depth_model="vits", lifetime=lifetime)
+                              upgrade=upgrade, depth_model="vits", lifetime=lifetime, phase=False,
+                              join_jitter=0.0, join_seed=0)
     capacity.setup_streamsplat_server = fake_server
     (out / "go").write_text(repr(time.time() + 0.5))
     capacity.serve_elastic(args)
