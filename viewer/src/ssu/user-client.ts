@@ -8,7 +8,8 @@
 //      send {"event":"shown","keyframe":k} so the server can measure end-to-end latency.
 //
 // URL parameters: server=ws://localhost:8765 (the fake server, ssu/fake-server.mjs, or the real one),
-// source=camera|pattern, connect=1 to connect on load, measure=<s> for G28's measurement (measure.ts).
+// source=camera|pattern, connect=1 to connect on load, measure=<s> for G28's measurement (measure.ts),
+// weight=<n> for the live server's weighted sharing (#28).
 import { sparkline, HISTORY } from './sparkline';
 import type { SsuStats } from './ssu-apply';
 import { measureConfig, environment, clearStats, snapshotStats, banner, report, guardVisibility, INTERRUPTED_TEXT } from './measure';
@@ -129,7 +130,9 @@ const CLOSE_TEXT: Record<number, string> = { 1000: '已結束', 1011: 'server �
 function connect() {
     if (ws) return;
     setConn('連線中', 'wait');
-    ws = new WebSocket(`${SERVER}/user`);
+    // weight=<n> is passed to the server (#28: with --policy wfq this user gets n shares of the GPU, G32)
+    const weight = params.get('weight');
+    ws = new WebSocket(`${SERVER}/user${weight ? `?weight=${encodeURIComponent(weight)}` : ''}`);
     ws.binaryType = 'arraybuffer';
     $('connect').textContent = '中斷';
 
