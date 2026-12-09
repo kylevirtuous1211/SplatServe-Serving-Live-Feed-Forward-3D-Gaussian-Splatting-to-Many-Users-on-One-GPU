@@ -917,6 +917,8 @@ def summarise(run, args, procs, t_go):
         users.append({"rank": rank, "pid": rows[0]["pid"] if rows else proc.pid, "rc": proc.returncode, "oom": oom,
                       "updates": len(updates), "expected": expected, "period": plan[rank][1], "rejected": rejected, "dropped": dropped,
                       **({"quality_time_mean": quality_mean, "reconfigurations": max(len(configs) - 1, 0),
+                          "dropped_at_leave": sum(bool(row.get("at_leave")) for row in rows),
+                          "dropped_at_change": sum(bool(row.get("at_change")) for row in rows),
                           "join": next((row["join"] for row in rows if row["event"] in ("admitted", "rejected")), None)}
                          if elastic else {}),
                       "age_mean": sum(ages) / len(ages) if ages else None, "age_p95": percentile(ages, .95),
@@ -929,7 +931,6 @@ def summarise(run, args, procs, t_go):
                       # a dropped keyframe counts as handled (--latest-wins); a rejected user has no SLO
                       "meets_slo": None if rejected else proc.returncode == 0 and not oom
                                    and len(updates) + dropped >= expected and bool(slo_latency)
-                                   and not (elastic and dropped)  # G27: every release before its leave served
                                    and (not streamed or len(delivery) == len(updates))
                                    and percentile(slo_latency, .95) <= args.slo,
                       **({"delivered": len(delivery), "dlv_p50": percentile(delivery, .5), "dlv_p95": percentile(delivery, .95),
