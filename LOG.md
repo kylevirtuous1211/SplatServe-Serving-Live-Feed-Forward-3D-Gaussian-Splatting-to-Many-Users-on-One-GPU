@@ -2306,6 +2306,70 @@ Nothing. It extends G28: the CPU part G28 measured is now optional.
 
 ---
 
+## G34 - The live server, with real WebSocket users uploading JPEGs over loopback, serves 20 users at 1 Hz within the SLO (worst p95 0.18-0.44 s); 21 and 22 pass one repeat of two. Outside the GPU loop an update spends 7 ms. Its admission control admits 22 of 30, and 1-4 of them miss the SLO, because the update-time estimate falls to 38-40 ms while few users are served, against 45-46 ms at 20 users
+
+**Question.**
+Issues #20 and #3. Every capacity so far (G16-G32) simulated its users inside the server process. The live server (`bench/live_server.py`, #28) takes real WebSocket connections: it receives a JPEG, decodes it on a CPU thread, runs StreamSplat, encodes q8, sends it, and gets `shown` back.
+How many users does it keep within the SLO, how much of the end-to-end time is outside the GPU, and does its admission control admit only users it can serve?
+
+**Setup.**
+- Lane: exploratory; registration in the runner header, approved in plan mode on 2026-12-09 (2b84ecd, cherry-picked from c2bdcde).
+- Server: `bench/live.sh` defaults (OptD, ViT-S depth, round-robin, capture phases spread over the period, JPEG decode on 2 CPU threads, q8, period 1 s); a fresh server for every run.
+- Users: `probes/live_client.py` in the same image, N headless users over loopback, one connecting every 0.25 s, each uploading a 512x288 KITTI-360 JPEG (quality 90) per capture, 60 s.
+- SLO: a result for every uploaded keyframe except keyframe 0 and the last, and p95 of e2e (the JPEG's arrival to `shown`) <= 1 s. A run passes when every admitted user meets it.
+- Step 1: admission off, N = 18-26, 2 repeats, G2's stopping rule; capacity = the largest N where both repeats pass. Step 2: the server's admission (margin 0.89), 30 users offered, 2 repeats.
+- Contamination (redo): more than one GPU process, or CPUs over 25% busy on average. Bug checks: the client's protocol checks and no traceback in the server log.
+- Runs: 2026-12-09 12:19-12:52Z, after 2b84ecd. No run contaminated (one GPU PID everywhere, CPUs 3.9-10.7% busy), none redone; bug checks passed. Step 1 stopped after N = 24.
+
+**Command.**
+```
+bash experiments/live/run_G34_live-capacity.sh           # step 1 and step 2, resumable
+bash experiments/live/run_G34_live-capacity.sh metrics   # re-derives outputs/live/G34/metrics.json
+```
+
+**Result.**
+
+| N | Pass (r1, r2) | Worst e2e p95 (s) | Median e2e p50 (ms) | Outside GPU loop p50 (ms) | Service p50 (ms) | Updates/s | Queue drops | J per update |
+|---|---|---|---|---|---|---|---|---|
+| 18 | yes, yes | 0.180, 0.179 | 53, 53 | 6.9, 6.8 | 42.3, 42.5 | 17.1, 16.9 | 0, 0 | 13.2, 13.4 |
+| 19 | yes, yes | 0.227, 0.231 | 64, 65 | 6.7, 7.0 | 43.8, 43.9 | 17.8, 18.0 | 0, 0 | 13.0, 12.9 |
+| 20 | yes, yes | 0.270, 0.438 | 99, 108 | 7.8, 7.4 | 44.3, 45.6 | 18.7, 18.7 | 0, 0 | 12.9, 12.8 |
+| 21 | no, yes | 1.029, 0.944 | 130, 197 | 7.1, 7.1 | 45.8, 46.3 | 19.6, 19.6 | 1, 0 | 12.6, 12.7 |
+| 22 | no, yes | 1.030, 0.531 | 435, 131 | 7.0, 6.7 | 46.2, 44.9 | 19.8, 20.5 | 32, 0 | 12.7, 12.5 |
+| 23 | no, no | 1.040, 1.049 | 448, 489 | 7.1, 6.7 | 45.3, 45.9 | 20.2, 20.0 | 72, 83 | 12.4, 12.4 |
+| 24 | no, no | 1.042, 1.048 | 485, 487 | 7.0, 6.7 | 46.1, 45.3 | 19.7, 20.2 | 145, 118 | 12.6, 12.4 |
+
+| Step 2 | Admitted / refused | Users missing the SLO | Worst e2e p95 (s) | Median e2e p50 (ms) | Queue drops |
+|---|---|---|---|---|---|
+| r1 | 22 / 8 | 4 | 1.034 | 192 | 6 |
+| r2 | 22 / 8 | 1 | 1.004 | 137 | 0 |
+
+- Capacity 20. The server saturates near 20 updates/s, so 21 and 22 users sit at the edge: one repeat passes, the other builds a queue.
+- The service time grows with load, from 42 ms at 18 users to 45-46 ms from 20 users on; the e2e median rises from 53 ms to about 0.45 s once the queue builds.
+- Outside the GPU loop (e2e minus the server's arrival-to-encoded time), an update spends 6.7-7.8 ms at the median at every N: JPEG decode, encoding hand-off, the WebSocket send and `shown` over loopback.
+- The client's capture-to-result time matches the server's e2e within 1 ms at the median.
+- GPU power 225-258 W; 12.4-13.4 J per update, falling slightly with load.
+- Admission: the warm-up measured 48.2 and 43.6 ms per update ("admits about 18" and "about 20"), but the estimate the server admitted with (load / users at each admission) fell to 38.1-40.0 ms. The estimate is an EWMA of measured updates, and while few users are served each update is faster. It admitted the 21st and 22nd users on that low estimate; at 22 users the service time is 45 ms, so the server was over capacity and 1-4 users missed the SLO.
+
+**Against the predictions registered in the runner header.**
+- P1 capacity 21-24, refuted below 19 or above 25: **not refuted, below the estimate** (20).
+- P2 worst e2e p95 at the capacity 0.2-1.0 s; at N = 18 median e2e 50-200 ms: **holds** (0.27-0.44 s; 53 ms).
+- P3 step 2 admits 19-24 and every admitted user meets the SLO: **refuted** (22 admitted in both repeats, within range, but 4 and 1 users missed the SLO, worst p95 1.034 and 1.004 s).
+- P4 outside the GPU loop under 20 ms at the median at N = 18: **holds** (6.8-6.9 ms).
+
+**Cost.**
+About 34 minutes of GPU, unattended.
+
+**What it does not show.**
+- A real network: every user is on loopback; Wi-Fi or the internet adds its own delay and jitter.
+- Real cameras and browsers: the users are headless clients replaying one clip; G28 and G33 measured the browser side.
+- Whether admission with the loaded service time (45-46 ms) admits exactly 20: the fix is not run here and needs its own registration.
+
+**What it overturns.**
+G19's admission rule (admit while (admitted + 1) / period <= margin x the measured rate) assumed the measured rate holds under load. With an EWMA measured at low load it does not: the rate falls as users are added.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
@@ -2339,3 +2403,4 @@ Nothing. It extends G28: the CPU part G28 measured is now optional.
 | Running the JPEG decode on its own thread keeps back-to-back StreamSplat at 0.97-1.02x pre-decoded frames (G30 P1) | G30 | 0.969x; with `--period 0` every release is at go, so the thread decodes ahead, yet its CPU time still slows the loop. |
 | Decoding each keyframe in the GPU loop on the CPU keeps the worst p95 within 0.05 s of pre-decoded frames (G30 P4, reported) | G30 | 0.11-0.76 s against 0.07 at 11-13 users: the inline decode's p99 is 31 ms; on a thread the tail matches. |
 | Capping the heavy user's process at 35% of the SMs costs 5-25% of the updates served with round-robin, and leaves the heavy user 2-5 updates/s against 4.5-5.5 (G31 P4) | G31 | 4.3% (15.1 against 15.8 /s); the heavy user got 5.1 /s under the cap and 5.8 under round-robin, all just outside in the cap's favour. |
+| The live server's admission control admits only users it can serve: every admitted user meets the 1 s SLO with 30 offered (G34 P3) | G34 | 22 admitted in both repeats; 4 and 1 missed (worst p95 1.034 and 1.004 s). Its EWMA estimate fell to 38-40 ms at low load, against 45-46 ms at 20 users. |
