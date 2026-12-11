@@ -32,6 +32,9 @@ def show(reply):
         print(f"load {reply['load']:.2f} (update {reply['service'] * 1000:.1f} ms), "
               f"GPU allocated {reply['gpu_allocated'] / 2**20:.0f} MiB"
               + (", HIBERNATED (off the GPU)" if reply.get("hibernated") else ""))
+        batch = reply.get("batch") or {}
+        if batch.get("pid"):
+            print(f"best-effort tenant {batch['pid']}: {batch['state']}")
         print(f"{'rank':>4}  {'state':<9} {'profile':<7} {'period':>6} {'weight':>6} {'quality':>7}  idle  features")
         for u in sorted(reply["users"], key=lambda u: u["rank"]):
             print(f"{u['rank']:>4}  {u['state']:<9} {u['profile']:<7} {u['period']:>5.2f}s {u['weight']:>6.1f} "

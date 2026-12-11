@@ -38,6 +38,8 @@ export class VisorPanel {
           <div class="card-body">
             <div class="server-line"><span>整台 server</span><span class="st ok" data-k="server-state">在 GPU 上</span>
               <span style="flex:1"></span><span class="ops"><button data-k="hibernate" title="cuda-checkpoint：整個 process 的 GPU 狀態搬到主機記憶體，GPU 全部讓出">整台休眠</button><button data-k="wake">喚醒</button></span></div>
+            <div class="server-line" data-k="batch-line" hidden><span>批次工作</span><span class="st" data-k="batch-state"></span>
+              <span class="c" style="color:var(--ink-3);font-size:12px">server 休眠時才用 GPU</span></div>
             <div class="rows" data-k="rows">
               <div class="row visor head"><span>使用者</span><span>狀態</span><span>規格</span></div>
             </div>
@@ -116,6 +118,16 @@ export class VisorPanel {
         (this.el.querySelector('[data-k="hibernate"]') as HTMLButtonElement).disabled = m.hibernated;
         (this.el.querySelector('[data-k="wake"]') as HTMLButtonElement).disabled = !m.hibernated;
         if (m.ms !== undefined) this.say(`整台 server ${m.hibernated ? '休眠' : '喚醒'}（${m.reason ?? ''}），${m.ms.toFixed(0)} ms`);
+    }
+
+    // --preempt: the best-effort tenant's CUDA state (the server's "batch" event).
+    setBatch(m: { pid: number | null; state: string | null; ms?: number | null; reason?: string }) {
+        const line = this.el.querySelector('[data-k="batch-line"]') as HTMLElement;
+        line.hidden = !m.pid;
+        const chip = this.el.querySelector('[data-k="batch-state"]')!;
+        chip.textContent = m.state === 'running' ? `用 GPU 中（pid ${m.pid}）` : `被搶佔，在主機記憶體（pid ${m.pid}）`;
+        chip.className = `st ${m.state === 'running' ? 'ok' : 'idle'}`;
+        if (m.ms) this.say(`批次工作${m.state === 'running' ? '恢復' : '被搶佔'}（${m.reason ?? ''}），${m.ms.toFixed(0)} ms`);
     }
 
     private say(text: string, bad = false) {

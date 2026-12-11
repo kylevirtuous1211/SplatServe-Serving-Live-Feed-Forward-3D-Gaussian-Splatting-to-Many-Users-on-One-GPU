@@ -52,6 +52,9 @@ SplatVisor: each user's session is managed like a small virtual machine of the G
                   the CPU side keeps serving the sockets. A user joining, a migration arriving or a command that
                   needs the GPU wakes it first (`wake` by hand). Transparent to the code above, unlike suspend,
                   which moves only one session's features and knows what they are.
+  preemption      --preempt <pidfile>: a best-effort GPU tenant (bench/batch_job.py, in this container's PID
+                  namespace) gets the GPU only while this server hibernates; waking checkpoints it off the GPU
+                  first, hibernating restores it after. The tenant's code knows nothing of it (spot VMs).
   ws /migrate     server to server: {"event": "offer", ...} answered {"ok", "token"}, then the features in binary
                   chunks and {"event": "end"}, answered {"ok"}. Loopback only, as the server itself.
 
@@ -201,6 +204,7 @@ class Server:
         self.log = open(args.log, "a") if args.log else None
         self.hibernated, self.hibernations, self.last_busy = False, 0, now()  # SplatVisor: the process off the GPU
         self.gpu_lock = None  # asyncio.Lock, made in main(): one hibernate or wake at a time
+        self.batch = {"pid": None, "state": None}  # --preempt: the best-effort tenant's PID and CUDA state
 
     # ---- GPU side ----
     def warm_up(self):
@@ -733,18 +737,51 @@ class Server:
             print(f"{time.strftime('%H:%M:%S')} migration {token[:6]}: nobody came, reservation dropped", flush=True)
 
     # ---- SplatVisor: the whole process off the GPU ----
-    async def toggle(self):
-        """cuda-checkpoint --toggle on this process: running <-> checkpointed (its GPU memory in host memory)."""
+    async def cuda_checkpoint(self, *arguments):
+        """Runs NVIDIA's cuda-checkpoint; its output, or ValueError."""
         tool = shutil.which(self.args.cuda_checkpoint)
         if tool is None:
             raise ValueError(f"no {self.args.cuda_checkpoint} (NVIDIA/cuda-checkpoint; bench/live.sh mounts it from "
                              "$CUDA_CHECKPOINT)")
-        process = await asyncio.create_subprocess_exec(tool, "--toggle", "--pid", str(os.getpid()),
-                                                       stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        process = await asyncio.create_subprocess_exec(tool, *arguments, stdout=asyncio.subprocess.PIPE,
+                                                       stderr=asyncio.subprocess.PIPE)
         out, err = await process.communicate()
-        text = (out + err).decode().strip()
-        if process.returncode != 0 or text:
-            raise ValueError(f"cuda-checkpoint: {text or process.returncode}")
+        if process.returncode != 0 or err.strip():
+            raise ValueError(f"cuda-checkpoint: {(out + err).decode().strip() or process.returncode}")
+        return out.decode().strip()
+
+    async def toggle(self):
+        """cuda-checkpoint --toggle on this process: running <-> checkpointed (its GPU memory in host memory)."""
+        text = await self.cuda_checkpoint("--toggle", "--pid", str(os.getpid()))
+        if text:
+            raise ValueError(f"cuda-checkpoint: {text}")
+
+    async def set_batch(self, running, reason):
+        """--preempt: puts the best-effort tenant in `running` (True) or checkpointed (False) state."""
+        if not self.args.preempt:
+            return
+        try:
+            pid = int(Path(self.args.preempt).read_text())
+            os.kill(pid, 0)
+        except (OSError, ValueError):
+            self.batch = {"pid": None, "state": None}
+            return
+        try:
+            state = await self.cuda_checkpoint("--get-state", "--pid", str(pid))
+            want = "running" if running else "checkpointed"
+            ms = None
+            if state != want and state in ("running", "checkpointed"):
+                start = now()
+                await self.cuda_checkpoint("--toggle", "--pid", str(pid))
+                ms, state = (now() - start) * 1000, want
+                print(f"{time.strftime('%H:%M:%S')} batch {pid} {'restored' if running else 'preempted'} ({reason}): "
+                      f"{ms:.0f} ms", flush=True)
+        except ValueError as error:
+            print(f"{time.strftime('%H:%M:%S')} batch {pid}: {error}", flush=True)
+            return
+        if self.batch != {"pid": pid, "state": state} or ms is not None:
+            self.batch = {"pid": pid, "state": state}
+            self.broadcast({"event": "batch", **self.batch, "ms": ms, "reason": reason})
 
     async def hibernate(self, reason):
         """Moves this process's whole GPU state to host memory; only while no session is running."""
@@ -761,6 +798,7 @@ class Server:
             await self.toggle()
             self.hibernated, self.hibernations = True, self.hibernations + 1
             ms = (now() - start) * 1000
+            await self.set_batch(True, "server hibernated")
         self.broadcast({"event": "server", "hibernated": True, "ms": ms, "reason": reason, "reserved": reserved})
         print(f"{time.strftime('%H:%M:%S')} hibernated ({reason}): {ms:.0f} ms, {reserved / 2**20:.0f} MiB of tensors "
               "plus the CUDA context off the GPU", flush=True)
@@ -773,6 +811,7 @@ class Server:
             if not self.hibernated:
                 return {"hibernated": False}
             start = now()
+            await self.set_batch(False, reason)  # the GPU back from the best-effort tenant first
             await self.toggle()
             self.hibernated, self.last_busy = False, now()
             ms = (now() - start) * 1000
@@ -781,9 +820,15 @@ class Server:
         return {"hibernated": False, "ms": ms}
 
     async def auto_hibernate(self):
-        """--hibernate-after s: hibernates once no session has been running for s seconds."""
+        """--hibernate-after s: hibernates once no session has been running for s seconds; --preempt: keeps the
+        best-effort tenant checkpointed while this server is awake (it may start after the server)."""
         while True:
             await asyncio.sleep(0.5)
+            if self.args.preempt and not self.gpu_lock.locked():
+                async with self.gpu_lock:
+                    await self.set_batch(self.hibernated, "server hibernated" if self.hibernated else "server awake")
+            if self.args.hibernate_after <= 0:
+                continue
             busy = any(u.state in ("running", "migrating") for u in self.users.values()) or self.pending or self.jobs
             if busy or self.hibernated:
                 self.last_busy = now() if busy else self.last_busy
@@ -808,6 +853,7 @@ class Server:
                 reply["load"], reply["service"] = self.load(), self.service_estimate
                 reply["gpu_allocated"] = self.engine.torch.cuda.memory_allocated()
                 reply["hibernated"], reply["hibernations"] = self.hibernated, self.hibernations
+                reply["batch"] = self.batch
             elif cmd == "hibernate":
                 reply.update(await self.hibernate("operator"))
             elif cmd == "wake":
@@ -852,7 +898,7 @@ class Server:
         await self.safe_send(socket, json.dumps({"event": "snapshot", "t": now(),
                                                  "users": [self.state(user) for user in self.users.values()],
                                                  "load": self.load(), "profiles": PROFILES,
-                                                 "hibernated": self.hibernated}))
+                                                 "hibernated": self.hibernated, "batch": self.batch}))
         try:
             async for message in socket:  # SplatVisor commands
                 if isinstance(message, bytes):
@@ -903,7 +949,7 @@ class Server:
         self.loop = asyncio.get_running_loop()
         self.gpu_lock = asyncio.Lock()
         threading.Thread(target=self.gpu_loop, daemon=True).start()
-        if self.args.hibernate_after > 0:
+        if self.args.hibernate_after > 0 or self.args.preempt:
             asyncio.ensure_future(self.auto_hibernate())
         async with websockets.serve(self.handler, self.args.host, self.args.port, max_size=MAX_JPEG + 4096,
                                     compression=None, process_request=self.static, ping_interval=20, ping_timeout=60):
@@ -936,6 +982,8 @@ def main():
                         help="SplatVisor: suspend a session while its page is hidden, resume it when shown")
     parser.add_argument("--hibernate-after", type=float, default=0,
                         help="SplatVisor: seconds with no running session before the process leaves the GPU (0: never)")
+    parser.add_argument("--preempt", help="SplatVisor: PID file of a best-effort GPU tenant (bench/batch.sh) that runs "
+                                           "only while this server hibernates")
     parser.add_argument("--cuda-checkpoint", default="cuda-checkpoint", help="NVIDIA's cuda-checkpoint binary")
     parser.add_argument("--snapshots", default="outputs/live/snapshots", help="SplatVisor: where snapshots are saved")
     args = parser.parse_args()
