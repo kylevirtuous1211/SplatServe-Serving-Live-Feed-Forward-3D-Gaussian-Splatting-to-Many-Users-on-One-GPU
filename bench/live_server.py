@@ -16,11 +16,27 @@ Routes, on one port (default 127.0.0.1:8765), as issue #20 and its comments fix 
                          (binary, after a capture) and {"event": "shown", "keyframe": k} up. Rejected: close 4001.
                          w counts only with --policy wfq --allow-weight, clamped to [0.1, 100]; not a finite
                          number: close 4002.
-  ws /control[?preview=1] dashboards: snapshot / admitted / rejected / config / left / update / shown / drop / error;
-                         with preview=1 also every SSU1 result, the same bytes the user gets.
+  ws /control[?preview=1] dashboards: snapshot / admitted / rejected / config / left / update / shown / drop / error /
+                         state; with preview=1 also every SSU1 result, the same bytes the user gets. A dashboard (or
+                         bench/splatctl.py) may send SplatVisor commands, {"cmd": ..., "id": ...}, answered by
+                         {"event": "reply", "id": ..., "ok": ..., ...}; see SplatVisor below.
   GET anything else      the files under --static (the viewer's `npm run build` output), index.html for "/".
 The WebSocket routes accept any Origin (the pages may come from another port), and close codes 1000 and 1001 are
 both a normal leave.
+
+SplatVisor: each user's session is managed like a small virtual machine of the GPU (libvirt's verbs):
+  vGPU profiles   S, M, L: keyframe period 2, 1, 0.5 x --period, stride weight 1, 1, 2, and the expected PSNR of
+                  the frames between keyframes (G24: about 2.56 dB per doubling of the keyframe rate). /user?profile=S
+                  asks for one at join (default M); `profile` resizes a running session, if the GPU has room.
+  states          running (gets keyframes), paused (no keyframes, its cached features stay on the GPU), suspended
+                  (no keyframes, its features moved to host memory: the GPU memory comes back), queued (admitted
+                  under --overcommit while the GPU is full; started when room frees up). Only running sessions count
+                  in the load that admission, resume and resize check.
+  commands        list, pause, resume, suspend, profile, snapshot, restore, snapshots, evict; a user's own page may
+                  send {"event": "idle"} / {"event": "active"} (page hidden / shown): with --auto-suspend an idle
+                  session is suspended and resumed when it comes back.
+  snapshots       a session's cached features and its last SSU1 result, saved under --snapshots; restoring one into
+                  a session shows that result and continues streaming from that state.
 
   python -O bench/live_server.py [--port 8765] [--host 127.0.0.1] [--static viewer/dist] [--log events.jsonl]
 (bench/live.sh starts it in the StreamSplat image with the GPU.)
@@ -50,13 +66,36 @@ def weight_of(query, allowed):
     return min(capacity.WEIGHT_MAX, max(capacity.WEIGHT_MIN, weight))
 
 
+# SplatVisor's vGPU profiles: (period as a multiple of --period, stride weight, dB added to --quality). G24 measured
+# 2.56 dB per doubling of the keyframe rate on DAVIS val's frames between keyframes.
+PROFILES = {"S": (2.0, 1.0, -2.56), "M": (1.0, 1.0, 0.0), "L": (0.5, 2.0, 2.56)}
+STATES = ("running", "paused", "suspended", "queued")
+
+
+def tensors_to(value, device):
+    """A user's cached features (nested dicts of tensors, capacity.row_of) moved to `device`."""
+    if isinstance(value, dict):
+        return {key: tensors_to(item, device) for key, item in value.items()}
+    if hasattr(value, "to"):
+        return value.to(device, non_blocking=False)
+    return value
+
+
+def tensors_bytes(value):
+    if isinstance(value, dict):
+        return sum(tensors_bytes(item) for item in value.values())
+    return value.numel() * value.element_size() if hasattr(value, "numel") else 0
+
+
 class User:
-    def __init__(self, rank, socket, join, period, quality, weight):
+    def __init__(self, rank, socket, join, period, quality, weight, profile="M"):
         self.rank, self.socket, self.join, self.period, self.quality, self.weight = rank, socket, join, period, quality, weight
         self.phase, self.next_keyframe, self.waiting = 0.0, 0, None  # waiting: the keyframe asked for, not yet uploaded
         self.previous = None  # this user's cached features of its last keyframe (GPU thread only)
         self.releases = {}  # keyframe -> release time, until shown
         self.outbox, self.sending, self.active, self.task = None, False, True, None
+        self.profile, self.state, self.idle = profile, "running", False  # SplatVisor
+        self.last_message, self.state_bytes = None, 0  # the last SSU1 result (for snapshots); cached features' size
 
 
 class Engine:
@@ -129,6 +168,7 @@ class Server:
         self.args, self.loop = args, None
         self.users, self.controls, self.rejected = {}, {}, 0
         self.jobs, self.cond = {}, threading.Condition()  # rank -> (user, keyframe, release, frame): the newest only
+        self.gpu_tasks = []  # SplatVisor: (function, asyncio future) run by the GPU thread between updates
         self.decoder = concurrent.futures.ThreadPoolExecutor(max_workers=args.decoders)
         import update_format
         self.update_format = update_format
@@ -165,8 +205,18 @@ class Server:
         torch = self.engine.torch
         while True:
             with self.cond:
-                while not self.jobs:
+                while not self.jobs and not self.gpu_tasks:
                     self.cond.wait()
+                tasks, self.gpu_tasks = self.gpu_tasks, []
+            for function, future in tasks:  # SplatVisor: moves of cached features, snapshots
+                try:
+                    result = function()
+                    self.loop.call_soon_threadsafe(lambda f=future, r=result: f.done() or f.set_result(r))
+                except Exception as error:
+                    self.loop.call_soon_threadsafe(lambda f=future, e=error: f.done() or f.set_exception(e))
+            with self.cond:
+                if not self.jobs:
+                    continue
                 ranks = sorted(self.jobs)
                 if self.stride:
                     rank = self.stride.order(ranks, lambda rank: self.jobs[rank][2])[0]
@@ -179,6 +229,7 @@ class Server:
             try:
                 if user.previous is None or keyframe == 0:  # keyframe 0, or the user's first job to reach the GPU
                     user.previous = self.engine.prime(frame)
+                    user.state_bytes = tensors_bytes(user.previous)
                     continue
                 user.previous, pred_gs = self.engine.update(user.previous, frame)
                 end = now()
@@ -199,11 +250,18 @@ class Server:
                                            torch.cuda.memory_reserved())
 
     # ---- event loop side ----
-    def load(self):
-        return sum(self.service_estimate / user.period for user in self.users.values())
+    def load(self, extra=0.0):
+        """The GPU share the running sessions take (paused, suspended and queued ones take none), plus `extra`."""
+        return sum(self.service_estimate / user.period for user in self.users.values() if user.state == "running") + extra
+
+    def fits(self, period, minus=0.0):
+        """Whether one more running session at `period` keeps the load within --admission-margin (G19)."""
+        return self.load(self.service_estimate / period - minus) <= self.args.admission_margin
 
     def state(self, user):
-        return {"rank": user.rank, "join": user.join, "period": user.period, "quality": user.quality}
+        return {"rank": user.rank, "join": user.join, "period": user.period, "quality": user.quality,
+                "profile": user.profile, "state": user.state, "weight": user.weight, "idle": user.idle,
+                "state_bytes": user.state_bytes}
 
     def broadcast(self, message, binary=None):
         message = {"t": now(), **message}
@@ -227,9 +285,10 @@ class Server:
         await self.safe_send(socket, data)
         preview["busy"] = False
 
-    def choose_phase(self, period):
-        """G29's idea for live users: the phase in [0, period) on a 1/48 grid farthest from every other user's."""
-        others = [user.phase for user in self.users.values()]
+    def choose_phase(self, period, user=None):
+        """G29's idea for live users: the phase in [0, period) on a 1/48 grid farthest from every other running
+        user's."""
+        others = [other.phase for other in self.users.values() if other is not user and other.state == "running"]
         best, best_gap = 0.0, -1.0
         for slot in range(48):
             phase = slot * period / 48
@@ -264,7 +323,7 @@ class Server:
         future.add_done_callback(lambda done: self.loop.call_soon_threadsafe(self.decoded, user, keyframe, release, done))
 
     def decoded(self, user, keyframe, release, done):
-        if not user.active:
+        if not user.active or user.state != "running":  # SplatVisor: paused while the JPEG was decoded
             return
         try:
             frame = done.result()
@@ -286,6 +345,7 @@ class Server:
                         "service": service, "batch": 1, "reserved": reserved}, binary=message)
         if not user.active:
             return
+        user.last_message = message
         user.releases[keyframe] = release
         for old in [k for k in user.releases if k < keyframe - 30]:
             del user.releases[old]
@@ -315,30 +375,39 @@ class Server:
 
     async def handle_user(self, socket):
         args = self.args
-        if (len(self.users) + 1) / args.period > args.admission_margin / self.service_estimate or len(self.users) >= args.max_users:
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(socket.path).query)
+        profile = query.get("profile", ["M"])[0]
+        if profile not in PROFILES:
+            await socket.close(4002, "bad profile")
+            return
+        period = args.period * PROFILES[profile][0]
+        state = "running" if self.fits(period) else "queued" if args.overcommit else None
+        if state is None or len(self.users) >= args.max_users:
             self.rejected += 1
             self.broadcast({"event": "rejected", "load": self.load()})
             await socket.close(4001, "server full")
             return
         rank = next(r for r in range(args.max_users) if r not in self.users)
-        query = urllib.parse.parse_qs(urllib.parse.urlparse(socket.path).query)
         try:
-            weight = weight_of(query, self.stride is not None and args.allow_weight)
+            explicit = "weight" in query and self.stride is not None and args.allow_weight
+            weight = weight_of(query, True) if explicit else PROFILES[profile][1]
         except ValueError:
             await socket.close(4002, "bad weight")
             return
-        user = User(rank, socket, now(), args.period, args.quality, weight)
+        user = User(rank, socket, now(), period, args.quality + PROFILES[profile][2], weight, profile)
+        user.state = state
         if self.stride:  # a reused rank starts at the current pass, as a user back from idle does
             with self.cond:
                 self.stride.weights[rank] = weight
                 self.stride.passes[rank] = self.stride.virtual
-        user.phase = self.choose_phase(user.period)
         self.users[rank] = user
         await self.safe_send(socket, json.dumps({"event": "admitted", "t": now(), "rank": rank, "period": user.period,
-                                                 "quality": user.quality, "width": WIDTH, "height": HEIGHT}))
+                                                 "quality": user.quality, "width": WIDTH, "height": HEIGHT,
+                                                 "profile": profile, "state": state}))
         self.broadcast({"event": "admitted", **self.state(user), "load": self.load()})
-        print(f"{time.strftime('%H:%M:%S')} user {rank} admitted ({len(self.users)} in service)", flush=True)
-        user.task = asyncio.ensure_future(self.capture_loop(user))
+        print(f"{time.strftime('%H:%M:%S')} user {rank} admitted, {state} ({len(self.users)} in service)", flush=True)
+        if state == "running":
+            self.start_capture(user)
         try:
             async for message in socket:
                 if isinstance(message, bytes):
@@ -350,25 +419,216 @@ class Server:
                         continue
                     if event.get("event") == "shown" and isinstance(event.get("keyframe"), int):
                         self.shown(user, event["keyframe"])
+                    elif event.get("event") in ("idle", "active"):
+                        await self.user_idle(user, event["event"] == "idle")
+                    elif event.get("event") == "profile":  # a user resizing its own session
+                        reply = await self.command({"cmd": "profile", "rank": rank, "profile": event.get("profile")})
+                        if not reply["ok"]:
+                            await self.safe_send(socket, json.dumps({"event": "refused", "t": now(), **reply}))
         except Exception:
             pass
         finally:  # any close code (1000, 1001, or a dropped connection) is a leave
             user.active = False
-            user.task.cancel()
+            if user.task:
+                user.task.cancel()
             with self.cond:
                 self.jobs.pop(rank, None)
             del self.users[rank]
             self.broadcast({"event": "left", "rank": rank})
             print(f"{time.strftime('%H:%M:%S')} user {rank} left ({len(self.users)} in service)", flush=True)
+            await self.promote()
+
+    # ---- SplatVisor: session lifecycle ----
+    def start_capture(self, user):
+        """(Re)start asking `user` for keyframes, at a phase away from the other running users' (G29)."""
+        if user.task:
+            user.task.cancel()
+        user.waiting = None
+        user.phase = self.choose_phase(user.period, user)
+        user.task = asyncio.ensure_future(self.capture_loop(user))
+
+    def stop_capture(self, user):
+        if user.task:
+            user.task.cancel()
+            user.task = None
+        user.waiting = None
+        with self.cond:
+            self.jobs.pop(user.rank, None)
+
+    def on_gpu(self, function):
+        """Runs `function` on the GPU thread between two updates; an asyncio future of its result."""
+        future = self.loop.create_future()
+        with self.cond:
+            self.gpu_tasks.append((function, future))
+            self.cond.notify()
+        return future
+
+    async def set_state(self, user, state):
+        """Moves a session between running, paused and suspended (with its cached features to host memory and
+        back). Returns None, or why it cannot."""
+        old = user.state
+        if state == old:
+            return None
+        if state == "running" and not self.fits(user.period):
+            return "the GPU is full"
+        if state in ("paused", "suspended", "queued"):
+            self.stop_capture(user)
+        if state == "suspended" and user.previous is not None:
+            def to_host():
+                torch = self.engine.torch
+                user.previous = tensors_to(user.previous, "cpu")
+                torch.cuda.empty_cache()
+                return torch.cuda.memory_allocated()
+            await self.on_gpu(to_host)
+        if old == "suspended" and user.previous is not None:
+            await self.on_gpu(lambda: setattr(user, "previous", tensors_to(user.previous, "cuda")))
+        user.state = state
+        if state == "running":
+            self.start_capture(user)
+        await self.safe_send(user.socket, json.dumps({"event": "config", "t": now(), "period": user.period,
+                                                      "quality": user.quality, "profile": user.profile,
+                                                      "state": state}))
+        self.broadcast({"event": "state", **self.state(user), "load": self.load()})
+        print(f"{time.strftime('%H:%M:%S')} user {user.rank}: {old} -> {state}", flush=True)
+        if old == "running":
+            await self.promote()
+        return None
+
+    async def promote(self):
+        """Starts queued sessions, oldest first, while the GPU has room (--overcommit)."""
+        for user in sorted((u for u in self.users.values() if u.state == "queued"), key=lambda u: u.join):
+            if not self.fits(user.period):
+                break
+            await self.set_state(user, "running")
+
+    async def user_idle(self, user, idle):
+        user.idle = idle
+        if not self.args.auto_suspend:
+            return
+        if idle and user.state == "running":
+            await self.set_state(user, "suspended")
+        elif not idle and user.state == "suspended":
+            if await self.set_state(user, "running"):  # no room: wait in the queue
+                await self.set_state(user, "queued")
+
+    async def set_profile(self, user, profile):
+        period = self.args.period * PROFILES[profile][0]
+        if user.state == "running" and not self.fits(period, minus=self.service_estimate / user.period):
+            return "the GPU is full"
+        smaller = period > user.period
+        user.profile, user.period = profile, period
+        user.quality = self.args.quality + PROFILES[profile][2]
+        user.weight = PROFILES[profile][1]
+        if self.stride:
+            with self.cond:
+                self.stride.weights[user.rank] = user.weight
+        if user.state == "running":
+            self.start_capture(user)
+        await self.safe_send(user.socket, json.dumps({"event": "config", "t": now(), "period": user.period,
+                                                      "quality": user.quality, "profile": profile,
+                                                      "state": user.state}))
+        self.broadcast({"event": "state", **self.state(user), "load": self.load()})
+        print(f"{time.strftime('%H:%M:%S')} user {user.rank}: profile {profile}", flush=True)
+        if smaller:
+            await self.promote()
+        return None
+
+    def snapshot_path(self, name):
+        if not name or not all(c.isalnum() or c in "-_" for c in name):
+            raise ValueError(f"bad snapshot name {name!r}")
+        return Path(self.args.snapshots) / f"{name}.pt"
+
+    async def snapshot(self, user, name):
+        if user.previous is None or user.last_message is None:
+            raise ValueError("no result yet")
+        path = self.snapshot_path(name)
+        message, meta = user.last_message, {"rank": user.rank, "profile": user.profile, "t": now()}
+
+        def save():
+            torch = self.engine.torch
+            path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"previous": tensors_to(user.previous, "cpu"), "ssu": bytes(message), "meta": meta}, path)
+            return path.stat().st_size
+        return await self.on_gpu(save)
+
+    async def restore(self, user, name):
+        path = self.snapshot_path(name)
+        if not path.is_file():
+            raise ValueError(f"no snapshot {name}")
+
+        def load():
+            saved = self.engine.torch.load(path, map_location="cpu")
+            device = "cpu" if user.state == "suspended" else "cuda"
+            user.previous = tensors_to(saved["previous"], device)
+            user.state_bytes = tensors_bytes(user.previous)
+            return saved["ssu"]
+        message = self.update_format.rewrite(await self.on_gpu(load), user=user.rank, keyframe=-1, restored=name)
+        user.last_message = message
+        await self.safe_send(user.socket, message)  # the snapshot's picture, at once
+        self.broadcast({"event": "restored", "rank": user.rank, "name": name}, binary=message)
+        return len(message)
+
+    async def command(self, m):
+        """One SplatVisor command (from /control or a user's own page). Returns the reply."""
+        cmd, rank = m.get("cmd"), m.get("rank")
+        user = self.users.get(rank) if isinstance(rank, int) else None
+        reply = {"event": "reply", "id": m.get("id"), "cmd": cmd, "rank": rank, "ok": True}
+        try:
+            if cmd == "list":
+                reply["users"] = [self.state(u) for u in self.users.values()]
+                reply["load"], reply["service"] = self.load(), self.service_estimate
+                reply["gpu_allocated"] = self.engine.torch.cuda.memory_allocated()
+            elif cmd == "snapshots":
+                folder = Path(self.args.snapshots)
+                reply["snapshots"] = sorted(p.stem for p in folder.glob("*.pt")) if folder.is_dir() else []
+            elif user is None:
+                raise ValueError(f"no user {rank}")
+            elif cmd in ("pause", "suspend"):
+                why = await self.set_state(user, "paused" if cmd == "pause" else "suspended")
+                if why:
+                    raise ValueError(why)
+            elif cmd == "resume":
+                why = await self.set_state(user, "running")
+                if why:
+                    raise ValueError(why)
+            elif cmd == "profile":
+                if m.get("profile") not in PROFILES:
+                    raise ValueError(f"profile must be one of {', '.join(PROFILES)}")
+                why = await self.set_profile(user, m["profile"])
+                if why:
+                    raise ValueError(why)
+            elif cmd == "snapshot":
+                name = m.get("name") or f"user{rank}-{time.strftime('%H%M%S')}"
+                reply["name"], reply["bytes"] = name, await self.snapshot(user, name)
+            elif cmd == "restore":
+                reply["bytes"] = await self.restore(user, m.get("name"))
+            elif cmd == "evict":
+                await user.socket.close(4003, "evicted by the operator")
+            else:
+                raise ValueError(f"unknown command {cmd!r}")
+        except Exception as error:
+            reply.update(ok=False, error=str(error))
+        return reply
 
     async def handle_control(self, socket):
         query = urllib.parse.parse_qs(urllib.parse.urlparse(socket.path).query)
         self.controls[socket] = {"on": query.get("preview") == ["1"], "busy": False}
         await self.safe_send(socket, json.dumps({"event": "snapshot", "t": now(),
                                                  "users": [self.state(user) for user in self.users.values()],
-                                                 "load": self.load()}))
+                                                 "load": self.load(), "profiles": PROFILES}))
         try:
-            await socket.wait_closed()
+            async for message in socket:  # SplatVisor commands
+                if isinstance(message, bytes):
+                    continue
+                try:
+                    m = json.loads(message)
+                except ValueError:
+                    continue
+                if isinstance(m, dict) and "cmd" in m:
+                    reply = await self.command(m)
+                    await self.safe_send(socket, json.dumps({"t": now(), **reply}))
+        except Exception:
+            pass
         finally:
             self.controls.pop(socket, None)
 
@@ -428,6 +688,11 @@ def main():
     parser.add_argument("--decoders", type=int, default=2, help="CPU threads decoding JPEGs")
     parser.add_argument("--video", default=str(capacity.VIDEO), help="frames for the warm-up")
     parser.add_argument("--log", help="append every /control event as one JSON line")
+    parser.add_argument("--overcommit", action="store_true",
+                        help="SplatVisor: admit users while the GPU is full, queued until running sessions make room")
+    parser.add_argument("--auto-suspend", action=argparse.BooleanOptionalAction, default=True,
+                        help="SplatVisor: suspend a session while its page is hidden, resume it when shown")
+    parser.add_argument("--snapshots", default="outputs/live/snapshots", help="SplatVisor: where snapshots are saved")
     args = parser.parse_args()
     if args.allow_weight and args.policy != "wfq":
         parser.error("--allow-weight needs --policy wfq")

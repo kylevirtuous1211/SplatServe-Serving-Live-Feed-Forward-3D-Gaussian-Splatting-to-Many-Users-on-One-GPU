@@ -48,6 +48,9 @@ async def user(index, args, frames, results):
                     header = ssu_header(message)
                     if header["user"] != record["admitted"]["rank"]:
                         record["errors"].append(f"result for user {header['user']}")
+                    if "restored" in header:  # SplatVisor: a snapshot's picture, outside the keyframe order
+                        record.setdefault("restored", []).append(header["restored"])
+                        continue
                     record["results"].append({"keyframe": header["keyframe"], "recv": time.time(), "bytes": len(message),
                                               "server_end": header["server_end"], "release": header["release"]})
                     await socket.send(json.dumps({"event": "shown", "keyframe": header["keyframe"]}))
@@ -62,6 +65,8 @@ async def user(index, args, frames, results):
     except websockets.exceptions.ConnectionClosed as closed:
         if closed.rcvd and closed.rcvd.code == 4001:
             record["rejected"] = True
+        elif closed.rcvd and closed.rcvd.code == 4003:  # SplatVisor: evicted by the operator
+            record["evicted"] = True
         else:
             record["errors"].append(f"closed {closed.rcvd.code if closed.rcvd else None}")
 
