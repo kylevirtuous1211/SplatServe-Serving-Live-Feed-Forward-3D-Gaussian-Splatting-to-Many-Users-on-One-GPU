@@ -2366,6 +2366,7 @@ python3 -m json.tool outputs/stateful-recon/G37/checks/calibration.json   # the 
 python3 -m json.tool outputs/stateful-recon/G37/checks/equivalence.json   # the bug checks
 python3 -c 'import json,sys; w=json.load(open(sys.argv[1]))["step1"]["windows"]; [print(k, r, round(e["trim_ms"]/e["t_ms"], 3), round(e["wall_ms"]-e["t_ms"], 1)) for k in w for r, e in w[k].items()]' outputs/stateful-recon/G37/metrics.json   # trim time as a share of t(W), and wall minus t(W)
 python3 -c 'import json, sys, statistics as s; w = json.load(open(sys.argv[1]))["step1"]["windows"]; x = [int(k) + 2 for k in w]; [print("r" + r, "a", round(f.intercept, 1), "b", round(f.slope, 2), "R^2", round(s.correlation(x, y) ** 2, 3)) for r in "12" for y in [[w[k][r]["t_ms"] for k in w]] for f in [s.linear_regression(x, y)]]' outputs/stateful-recon/G37/metrics.json   # P5's fit for each repeat alone
+python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); w = m["step1"]["windows"]; [print(k, r, round(m["runs"][f"w{k}-294_r{r}"]["reserved_max_gb"], 2), round(n / 1e9, 2), round(m["runs"][f"w{k}-294_r{r}"]["reserved_max_gb"] * 1e9 / n, 3)) for k in w for r, e in w[k].items() for n in [e["resident_after_warmup"] + e["c_bytes"] + e["transient_max"]]]' outputs/stateful-recon/G37/metrics.json   # each window run's reserve, the allocated bytes N_m counts, and their ratio
 python3 -c 'import json, sys, statistics as s; f = s.linear_regression([5, 10, 20, 30, 40], [88, 120, 152, 184, 216]); line = lambda x: f.intercept + f.slope * x; print("table 7 line", round(line(10), 1), round(line(10) / 120, 3), round(f.slope, 2)); r = json.load(open(sys.argv[1]))["step0"]["R"]["R2"]["per_repeat"]; [print(k, round((v["40"]["fit_ms"] - v["10"]["fit_ms"]) / 30, 2), round(v["10"]["fit_ms"] / line(10), 3), round(120 - v["10"]["fit_ms"], 1)) for k, v in r.items()]' outputs/stateful-recon/G37/metrics.json   # R2's flag: table 7's own line at frame 10; per repeat, our slope, frame 10 against that line, and the shortfall from 120 ms
 ```
 
@@ -2413,19 +2414,20 @@ Step 0, 200 frames at 518x392 (n = 2):
 
 Step 1, 518x294 (n = 2 per arm, values for r1, r2):
 
-| W | t(W) (ms) | Aggregator (ms) | Wall (ms) | Trim (ms) | t(W) against `full-294`'s fit at W + 2 (P4) | A/A ratio, frames 1 to W + 1 | c(W) (GB) | N_c | N_m |
-|---|---|---|---|---|---|---|---|---|---|
-| 4 | 79.6, 67.7 | 64.9, 54.4 | 82.1, 70.2 | 1.06, 1.06 | +13.4%, +11.0% | 0.71, 1.04 | 0.386 | 10, 12 | 108 |
-| 9 | 71.5, 72.6 | 58.3, 59.1 | 74.8, 76.1 | 1.99, 1.99 | -13.4%, -1.2% | 0.74, 1.05 | 0.771 | 11, 11 | 54 |
-| 16 | 87.9, 86.4 | 75.1, 74.0 | 92.7, 91.1 | 3.33, 3.33 | -12.0%, -5.1% | 0.83, 0.99 | 1.311 | 9, 9 | 31 |
-| 32 | 129.5, 129.3 | 117.8, 117.7 | 137.3, 137.1 | 6.44, 6.44 | -7.2%, -1.3% | 0.85, 1.00 | 2.545 | 6, 6 | 16 |
-| 64 | 209.2, 211.7 | 197.8, 200.1 | 223.1, 225.8 | 12.56, 12.56 | -4.4%, +0.4% | 0.93, 1.02 | 5.014 | 3, 3 | 8 |
+| W | t(W) (ms) | Aggregator (ms) | Wall (ms) | Trim (ms) | t(W) against `full-294`'s fit at W + 2 (P4) | A/A ratio, frames 1 to W + 1 | c(W) (GB) | Reserved, largest (GB) | N_c | N_m |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 4 | 79.6, 67.7 | 64.9, 54.4 | 82.1, 70.2 | 1.06, 1.06 | +13.4%, +11.0% | 0.71, 1.04 | 0.386 | 8.07 | 10, 12 | 108 |
+| 9 | 71.5, 72.6 | 58.3, 59.1 | 74.8, 76.1 | 1.99, 1.99 | -13.4%, -1.2% | 0.74, 1.05 | 0.771 | 9.19 | 11, 11 | 54 |
+| 16 | 87.9, 86.4 | 75.1, 74.0 | 92.7, 91.1 | 3.33, 3.33 | -12.0%, -5.1% | 0.83, 0.99 | 1.311 | 10.11 | 9, 9 | 31 |
+| 32 | 129.5, 129.3 | 117.8, 117.7 | 137.3, 137.1 | 6.44, 6.44 | -7.2%, -1.3% | 0.85, 1.00 | 2.545 | 14.05 | 6, 6 | 16 |
+| 64 | 209.2, 211.7 | 197.8, 200.1 | 223.1, 225.8 | 12.56, 12.56 | -4.4%, +0.4% | 0.93, 1.02 | 5.014 | 24.81 | 3, 3 | 8 |
 
 - `full-294` completed 200 frames in both repeats; its fit over frames 5-200 has a slope of 2.475 and 2.499 ms per frame, an intercept of 55.3 and 46.0 ms, and R^2 0.965 and 0.969.
   It stays below 900 ms at frame 200 in both repeats, so the largest cache length for the plan's step 7 is ">= 200 (bound)", not an optimum.
   Its reserve reached 49.85 GB in both repeats.
 - Every window's c(W) equals (1 + W)(76,873,728 + 262,144) B to the byte, so a cached frame at 518x294 holds 76.9 MB plus 0.26 MB for the camera head.
   The resident set after warm-up is 6.859 GB; the largest transient is 0.629 GB at W = 4, 9 and 16, 0.696 GB at 32 and 1.111 GB at 64.
+- The reserve, identical in both repeats, is 1.03x (W = 4) to 1.91x (W = 64) the allocated bytes N_m counts (the resident set plus c(W) plus the largest transient: 7.87 to 12.98 GB).
 - The trim grows with W: 1.3-1.6% of t(W) at W = 4, 2.7-2.8% at 9, 3.8-3.9% at 16, 5.0% at 32 and 5.9-6.0% at 64.
   Wall minus t(W), which holds the upload, normalisation, trim and download, is 2.4-2.5 ms at W = 4 and 14.0-14.1 ms at W = 64.
 - P5's fit of the mean t(W) over the two repeats against W + 2: a = 49.8 ms, b = 2.40 ms per frame, R^2 0.989.
@@ -2479,6 +2481,7 @@ Step 1, 518x294 (n = 2 per arm, values for r1, r2):
   c(W) **holds** to the byte at every W.
 - P6, no W with N_m < N_c: **holds** (N_c 3-12, N_m 8-108; N_m exceeds N_c at every W).
   N_c uses G16's 0.89, calibrated on the server's back-to-back rate before G36's slowdown, and nothing here converts point clouds or streams, so it ranks the windows and is not a capacity.
+  N_m counts allocated bytes, so it is an upper bound too: in these runs the reserve was 1.03-1.91x the allocated bytes, and the untrimmed `full-392` ran out of memory at 31 GB allocated, so N_m may overstate how many users fit; the plan's step 6 measures it in the server.
 
 **Cost.**
 About 20 minutes of GPU (the 21 timed runs about 18 minutes, the calibration 27 s, the bug checks about 1 minute) in 57 minutes of wall clock, of which 10 minutes were the registered quiet wait and 15 minutes a wait for another project's CPU load; the lab's own GPU, no charge.
@@ -2494,7 +2497,7 @@ About 20 minutes of GPU (the 21 timed runs about 18 minutes, the calibration 27 
 
 **What survives.**
 - The released StreamVGGT at 05682bc reproduces v2 table 7's memory slope, its time slope and its level at frame 40 on this GPU under the registered protocol (n = 5 at 40 frames, n = 2 at 200).
-- At 518x294 the serving costs may be quoted by later registrations, with the machine caveat: one frame takes a + b (W + 2) ms of model time, with a = 46.9 ms and b = 2.47 in the quiet repeat (52.8 and 2.32 in the repeat with the CPU-loaded run), plus a trim of 1-13 ms, and each user holds (1 + W) x 77.1 MB of cache.
+- At 518x294 the serving costs may be quoted by later registrations, with the machine caveat: one frame takes a + b (W + 2) ms of model time, with a = 46.9 ms and b = 2.47 in the quiet repeat (52.8 and 2.32 in the repeat with the CPU-loaded run), plus a trim of 1-13 ms, and each user holds (1 + W) x 77.1 MB of cache, in allocated bytes; the allocator reserved more (P6).
 - Trimming to frame 0 plus the latest W frames is correct (7 of 7 trims in the bug check at both resolutions, with the dropped-slot control failing each time) and keeps the cache constant once the window is full.
 - In the authors' setting at 518x392 (every frame's outputs kept on the GPU, the default allocator), the untrimmed run does not reach frame 200 on this card: both repeats ran out of memory at frame 192 with 31 GB allocated and 50 GB reserved.
   Whether the cache alone would last 200 frames was not tested.
