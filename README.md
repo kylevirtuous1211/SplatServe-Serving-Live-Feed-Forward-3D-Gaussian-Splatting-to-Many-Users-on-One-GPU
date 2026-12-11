@@ -132,7 +132,11 @@ The monitor offers 搬到… with `monitor.html?peers=ws://127.0.0.1:8766`.
   - a user joining woke it in 0.77–0.82 s, and a paused session kept its state through hibernation (keyframes 1 to 30 with no new keyframe 0);
   - hibernate is refused while a session runs; the monitor shows the server's state and has 整台休眠 / 喚醒.
 - Preemption, checked on 2026-12-11 (functional): with the server idle the batch job ran 22–23 updates/s and was the only process on the GPU; two users joining froze it in 1.14 s, and the server woke, 1.9 s in all before the first user was served; it did no update while the users were served (both got every result), and 10 s after they left it was restored in 0.69 s and continued at 22–23 updates/s. The monitor shows 批次工作 and its state.
-- Still to come: a registered measurement of resume time, memory returned and migration downtime under load.
+- Measured in G39 (LOG.md; runner `experiments/visor/run_G39_visor-costs.sh`, about 70 GPU minutes):
+  - suspend replies within 47 ms and the session's next result comes within 0.93 s of resume; the other users notice nothing;
+  - hibernate takes 1.0–1.1 s (2,312 MiB to no process) and wake 0.63–0.70 s; a user joining a hibernated server gets the first result 0.87 s later than on an awake one;
+  - 20 migrations under load (16 other users): 58–128 ms each, no keyframe lost, the other users' p95 95.9 → 98.7 ms;
+  - preemption: the batch job does nothing while users are served and runs at its full rate otherwise (1,088 updates per 120 s cycle, against 2,414 when sharing), but the first user waits 3.1 s (1.45 s without a batch job) and the users' p95 is 109 ms (60 ms without, 115 ms sharing). The tail's cause is not yet tested.
 
 ## Browser viewer
 

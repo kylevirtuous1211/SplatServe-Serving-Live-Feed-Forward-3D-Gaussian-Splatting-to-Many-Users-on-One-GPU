@@ -2428,6 +2428,78 @@ Updates in the replay of G27 and G29, and in brackets the releases dropped at a 
 
 ---
 
+## G39 - SplatVisor's mechanisms on the live server: a session suspends in 47 ms and resumes by its next keyframe; the whole process leaves the GPU in 1.0-1.1 s (2,312 MiB to 0) and wakes in 0.63-0.70 s, which delays a joining user's first result by 0.87 s; a session migrates between two servers in 58-128 ms with no keyframe lost; preempting a batch job gives it the GPU only while nobody is served, at its full rate, but costs the first user 3.1 s and leaves a p95 tail of 109 ms (C0 60 ms)
+
+**Question.**
+PR #36 gives each user's session a VM's lifecycle on the live server (suspend, migrate) and takes the whole process off the GPU with NVIDIA's cuda-checkpoint (hibernate, preempting a best-effort job).
+What does each cost the users, and what does it return?
+Two levels of reclaiming GPU memory are compared: suspend moves one session's features and knows what they are (application-aware); hibernate moves every allocation of the process without the code knowing (transparent).
+
+**Setup.**
+- Lane: exploratory; registered and approved on 2026-12-11 (plan in the runner's header), run the same evening on the RTX 6000 Ada, driver 595.91.07, cuda-checkpoint 595.91.07.
+- Server: `bench/live.sh` defaults (OptD, ViT-S depth, round-robin, q8, 1 Hz, admission 0.89), a fresh server per run. Users: `probes/live_client.py` headless browsers on loopback.
+- A1: 8 users; one session suspended, resumed 5 s later, 10 times (ranks 0-7 in turn).
+- A2: an idle server hibernated and woken 10 times, 3 s apart; then 20 single-user joins, alternately to an awake and a hibernated server.
+- B: two servers with 8 users each, 60 s without migration, then a 17th user moved between them 20 times, 2.5-4.5 s apart (seed 39), so the command falls at random points of its period.
+- C: cycles of 60 s with 4 users and 60 s without, 2 cycles per run, 3 runs per arm, arms interleaved. C0: no batch job. C1: `bench/batch.sh` (StreamSplat updates over the capacity clip, as fast as it can) runs throughout, sharing the GPU. C2: the same job with `--hibernate-after 10 --preempt`: it runs only while the server hibernates.
+- Contamination: a run with a GPU process other than its own server(s) and batch job, or a mean CPU busy above 25%, is rerun. Bug checks: live_client's protocol checks, no traceback, and in C2 no batch progress while users are admitted.
+- Deviations from the plan:
+  - The runner's first pass stopped after A1 on a shell error in its log cleanup (`wait` on a killed logger under `set -e`); A1's outputs were complete and its contamination check was run by hand before the runner went on.
+  - C1's first two attempts were flagged contaminated by two runner faults, not by other work: the batch job's PID was not recorded (`docker inspect` finds a container's init, not its child, when the PID namespace is shared; now `docker top`), and PyTorch's default threads made the batch job alone spin about 24% of the 32 cores. The batch job now runs on 2 CPU threads (`torch.set_num_threads(2)`, `OMP_NUM_THREADS=2`): CPU busy 3.8%, the same 23 updates/s in a standalone check. Both attempts are kept as `c_C1_1_contaminated_*`; every reported run is clean.
+
+**Command.**
+```
+CUDA_CHECKPOINT=~/tools/cuda-checkpoint/cuda-checkpoint sg docker -c "bash experiments/visor/run_G39_visor-costs.sh"
+bash experiments/visor/run_G39_visor-costs.sh metrics      # outputs/visor/G39/metrics.json from the raw outputs
+```
+
+**Results.**
+
+A. Reclaiming GPU memory at two levels.
+
+| | suspend one session (A1) | hibernate the process (A2) |
+|---|---|---|
+| command to done | 47 ms at most (reply) | 1,008-1,120 ms |
+| back | resume reply, next result within 0.93 s | wake 631-698 ms |
+| GPU memory returned | allocator: 24.6-28.1 MiB per suspend; nvidia-smi: 10-14 MiB (350 MiB at the first, when the cache was emptied) | nvidia-smi: 2,312 MiB to no process |
+| what the next user sees | nothing (the other 7 users keep their results) | admitted after 0.77 s instead of 0.005 s; first result 2.46 s instead of 1.60 s (medians, 10 joins each) |
+
+B. Live migration under load (20 migrations).
+- 58-128 ms from the command to the features loaded at the destination, 24.3 MiB copied each time.
+- No keyframe lost in any migration; the migrated user's results 0.953-1.061 s apart around each migration (the period is 1 s).
+- The other 16 users: e2e p95 95.9 ms without migration, 98.7 ms with migrations every 3.5 s; p50 54.5 and 55.6 ms.
+
+C. Preempting a best-effort batch job (6 cycles per arm; medians over cycles).
+
+| | C0 no batch | C1 sharing | C2 preempted |
+|---|---|---|---|
+| users' e2e p50 / p95 | 54.9 / 59.7 ms | 109.8 / 114.5 ms | 57.3 / 109.4 ms |
+| connect to first result (median, max) | 1.45, 2.03 s | 1.71, 2.11 s | 3.14, 4.12 s |
+| batch updates/s while users are served | - | 17.9 | 0 (no progress line in any cycle) |
+| batch updates/s while nobody is | - | 22.0 | 22.8 |
+| batch updates per 120 s cycle | - | 2,414 | 1,088 |
+| GPU memory peak | 2,882 MiB | 5,190 MiB | 2,886 MiB |
+
+- In C2 a join waits for the batch job to be checkpointed (1,125-1,217 ms) and the server to wake (1.81-2.00 s in all), then the usual 1.45 s to the first result; the batch job is restored 565-661 ms after the server hibernates.
+- C2's p50 is C0's, but its p95 is C1's: about one result in seven takes 83-141 ms, spread over the whole cycle and over all users, not only after the wake (per keyframe, C2's medians are 55-62 ms from keyframe 1 on).
+  Not measured, a suspect: while awake the server runs `cuda-checkpoint --get-state` on the batch job every 0.5 s, a new process that loads the CUDA driver each time.
+
+**Predictions.**
+- P1 refuted in part: the suspend reply is at most 47 ms (≤ 100) and the next result comes within 0.93 s of the resume (≤ 1.2 s), but the allocator's drop is 24.6-28.1 MiB, outside 24.3 ± 1 MiB in 7 of 10 suspends (the other users' updates move the allocator between the two readings).
+- P2 holds: hibernate 1,008-1,120 ms (0.8-2.0 s), wake 631-698 ms (0.5-1.5 s), no process on the GPU while hibernated, the first result 0.87 s later than on an awake server (0.5-1.5 s).
+- P3 holds: 58-128 ms (40-200), 20 of 20 migrations with no keyframe lost and a gap ≤ 1.3 s, the other users' p95 2.8 ms higher (< 50).
+- P4 refuted: C1's p95 is 1.92 x C0's (≥ 1.5, holds) and the batch job runs at 1.04 x its standalone rate in C2 (≥ 0.9, holds), but C2's p95 is 1.83 x C0's (within ± 25% predicted) and its first result takes 3.14 s, up to 4.12 s (1-3 s predicted).
+
+**What it means.**
+- Application-aware and transparent reclaiming are two different tools: suspend frees one session's 24 MiB in tens of milliseconds and nobody else notices; hibernate frees all 2.3 GB but only when nobody is served, and the next user pays 0.87 s.
+- Migration is cheap here because StreamSplat's state is small and does not change between keyframes: stop-and-copy fits inside one period, so pre-copy is not needed.
+- Preemption gives the idle GPU to a batch job at its full rate (1,088 updates per cycle, 45% of sharing's 2,414) without the users sharing the GPU with it, but in this implementation the users pay 3.1 s on their first result and a 109 ms tail.
+  The tail is not a cost of preemption itself until the polling suspect is tested; that needs its own registered run.
+
+**Overturns.** Nothing earlier; G39 is the first measurement of PR #36's mechanisms. README's functional checks of 2026-12-11 are superseded by these numbers.
+
+**Files.** `experiments/visor/run_G39_visor-costs.sh`, `experiments/visor/g39.py`; raw outputs under `outputs/visor/G39/` (untracked).
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
@@ -2468,3 +2540,5 @@ Updates in the replay of G27 and G29, and in brackets the releases dropped at a 
 | Phase costs the elastic arms about 1% of their updates (2,891-2,902 against 2,915-2,935), the releases skipped when a re-placed user's next release moves later (G29) | G35 | The unphased counts include back-filled releases; replayed under the rule now, phase serves 0.4-2.4% more. |
 | Every phase run meets the SLO, 8 of 8 (G29 P2) | G35 | Holds on p95, exit code and OOM only: no run checked that every release before its leave was served, and the replay leaves 1-2 releases at a leave in each jitter phase arm. |
 | G27's elastic arms reconfigure users 133 times light and 148 saturated (G27) | G35 | Counts changes undone at the same instant, when a leave and a join coincide; 57 and 86 in the replay under the rule now. |
+| Suspending a session lowers the allocator's allocated memory by its features' 24.3 ± 1 MiB (G39 P1) | G39 | 24.6-28.1 MiB, outside in 7 of 10: other users' updates move the allocator between the readings. The suspend reply (≤ 47 ms) and the resume (next result ≤ 0.93 s) hold. |
+| Preempting the batch job keeps users' p95 within 25% of no batch job and their first result within 1-3 s (G39 P4) | G39 | p95 109.4 ms against 59.7 ms (1.83 x), first result 3.14 s median, up to 4.12 s; p50 57.3 against 54.9 ms. |
