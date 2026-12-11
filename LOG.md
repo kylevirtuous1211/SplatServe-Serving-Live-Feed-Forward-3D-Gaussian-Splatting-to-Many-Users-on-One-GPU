@@ -2345,7 +2345,7 @@ Registration one of plan `misty-painting-summit`, approved in plan mode on 2026-
 - The machine: G36 (PR #34) found it about 14% slower back to back than at G16 under driver 595.112.07, with a code change ruled out and the driver not separated from other host changes.
   These are learning-lane numbers measured on that machine.
   The calibration against G36 is their standard, and their absolute times are not comparable to entries before G36 without that caveat.
-- Hygiene and calibration (`bench/recon_lib.sh`): the 1-minute load stayed below 8 for the registered 10 minutes (10:22:11-10:32:01Z, load 0.3-1.0), no MPS daemon, idle SM clock 210 MHz (default clocks).
+- Hygiene and calibration (`bench/recon_lib.sh`): the 1-minute load stayed below 8 for the registered 10 minutes (10:22:11-10:32:01Z, load 0.1-1.0), no MPS daemon, idle SM clock 210 MHz (default clocks).
   G16's step 0 (`depthbf16`, one user back to back) then ran at 14.13 updates/s against G36's `depthbf16` mean of 13.56, +4.2%, inside the registered 5%.
 - Bug checks (exit 3 on any failure) passed at 10:34:51Z, at both resolutions:
   - `step()` in the authors' mode is bitwise equal to `inference()` on 12 frames (max relative difference 0 for pts3d, conf, depth and camera_pose); the one-frame shift gives 0.030-0.769 at 518x392 and 0.031-0.875 at 518x294 (bound >= 1e-2);
