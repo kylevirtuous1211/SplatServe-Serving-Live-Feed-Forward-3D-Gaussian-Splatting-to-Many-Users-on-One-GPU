@@ -2541,6 +2541,7 @@ Registration two of plan `misty-painting-summit`, approved in plan mode on 2026-
   - `step()` against the authors' `inference_recurrent_lighter` under both rules, max relative difference at most 1e-5; positive controls, the two rules from frame 3 at least 1e-3 apart and a one-frame shift at least 1e-2;
   - the SDPA path against the authors' `cut3r` path, within its own tolerance because the kernels differ: point map relative difference median at most 1e-3 and 99th percentile at most 1e-2, camera translation within 1e-3 of the trajectory's extent, rotation within 0.1 degree;
   - no NaN, conf at least 1.
+- Bug checks on every timed run, as registered: no NaN, conf at least 1, each user's state exactly 3,932,160 B, peak flatness at most 1.05, and a peak of at most 8 GB at 512x384.
 - Operational readings, fixed in the header before any number: the SDPA relative difference is per pixel, |a - b| / |b| of the 3-vectors; the extent is the diagonal of the reference translations' bounding box; the rotation gap is the geodesic angle; R3 pairs repeats by number; "8 GB" is 8e9 bytes.
 - The machine: G36 (PR #34) found it about 14% slower back to back than at G16 under driver 595.112.07, with a code change ruled out and the driver not separated from other host changes.
   The calibration against G36's `depthbf16` mean (13.56 updates/s, within 5%) is the standard for G37 and G38, and any absolute time here would not be comparable to entries before G36 without that caveat.
@@ -2588,6 +2589,7 @@ Bug checks (12 frames; `checks/equivalence.json`, `checks/curope.json`, `checks/
   The strict load on the GPU found 1,248 tensors with no missing and no unexpected keys.
 - The one failure: at 512x384 the SDPA path's largest camera translation gap over the 12 frames is 2.2x its tolerance.
   The other three SDPA statistics at 512x384, and all four at 512x288, are inside.
+- The bug checks registered for every timed run (the state's 3,932,160 B, peak flatness, the 8 GB peak) read timed runs; none ran, so these checks were not run.
 - After the stop, by reading the code rather than by a new run: the comparison (`path_difference` in `bench/cut3r_step.py`) computes what the header registers, with the translation bound at 1e-3 of the reference translations' bounding-box diagonal.
   `step()` takes its rule from its argument, not from `model.config`, so the SDPA arm ran the `cut3r` rule against the authors' `cut3r` path.
 - Before the run, a CPU run of the check on 4 frames, with curope's kernel transcribed into PyTorch, had the SDPA path within its tolerance (runner header); it covered no CUDA kernel and a third of the frames.
