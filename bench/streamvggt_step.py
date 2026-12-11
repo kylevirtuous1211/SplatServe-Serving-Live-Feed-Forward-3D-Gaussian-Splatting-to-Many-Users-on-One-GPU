@@ -332,6 +332,11 @@ def at(line, frame):
     return line["slope"] * frame + line["intercept"]
 
 
+def spread(values):
+    values = list(values)
+    return [min(values), max(values)] if values else None
+
+
 def load_runs(out):
     runs = {}
     for path in sorted(out.glob("*_r*/meta.json")):
@@ -376,12 +381,14 @@ def step0(runs):
     if early_oom:
         holds = dict.fromkeys(holds, False)
     criteria = {
-        "R1": {"per_repeat": r1, "range": [min(r1.values()), max(r1.values())] if r1 else None, "holds": holds["R1"],
+        "R1": {"per_repeat": r1, "range": spread(r1.values()), "holds": holds["R1"],
                "threshold": "peak allocated (GB) against frame, frames 1-40, slope in 0.09-0.14 GB/frame"},
         "R2": {"per_repeat": r2, "holds": holds["R2"],
+               "range": {frame: spread(v[frame]["fit_ms"] for v in r2.values()) for frame in (1, 10, 40)},
                "below_0.8x_table7": sorted({rep for rep, v in r2.items() for p in v.values() if p["ratio_to_table7"] < 0.8}),
                "threshold": "model time fit on frames 5-40, at frames 1, 10 and 40 <= 2.5 x table 7 (63, 120, 216 ms)"},
         "R3": {"per_repeat": r3, "holds": holds["R3"],
+               "range": {key: spread(v[key] for v in r3.values()) for key in ("r2", "slope", "fit_40_over_1")},
                "threshold": "model time fit on frames 5-last: R^2 >= 0.95, slope <= 9.8 ms/frame, t(40)/t(1) in 2.3-5.1"}}
     reported = {}
     for rep, run in sorted(full40.items()):
@@ -477,6 +484,8 @@ def metrics(out):
               "step1": step1(runs, out), "contaminated_runs": contamination,
               "runs": {f"{arm}_r{rep}": {"frames": len(run["rows"]), "oom_frame": run["meta"]["oom_frame"],
                                          "weight_bytes": run["meta"]["weight_bytes"],
+                                         "reserved_max_gb": max(row["reserved"] for row in run["rows"]) / 1e9
+                                         if run["rows"] else None,
                                          "attention": run["meta"]["attention_ops_in_one_step"]}
                        for arm, reps in runs.items() for rep, run in reps.items()}}
     result["step1_complete"] = result["step1"]["complete"]
@@ -489,6 +498,7 @@ def metrics(out):
         print(name, json.dumps(value))
     for name, value in result["step1"].items():
         print(name, json.dumps(value))
+    print("reserved max GB:", json.dumps({name: run["reserved_max_gb"] for name, run in result["runs"].items()}))
     print("contaminated:", json.dumps(contamination))
 
 
