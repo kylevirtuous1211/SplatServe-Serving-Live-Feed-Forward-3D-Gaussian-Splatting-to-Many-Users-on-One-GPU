@@ -36,6 +36,8 @@ export class VisorPanel {
           <div class="panel-head"><span class="card-title">工作階段（SplatVisor）</span>
             </div>
           <div class="card-body">
+            <div class="server-line"><span>整台 server</span><span class="st ok" data-k="server-state">在 GPU 上</span>
+              <span style="flex:1"></span><span class="ops"><button data-k="hibernate" title="cuda-checkpoint：整個 process 的 GPU 狀態搬到主機記憶體，GPU 全部讓出">整台休眠</button><button data-k="wake">喚醒</button></span></div>
             <div class="rows" data-k="rows">
               <div class="row visor head"><span>使用者</span><span>狀態</span><span>規格</span></div>
             </div>
@@ -44,6 +46,9 @@ export class VisorPanel {
           </div>`;
         this.list = this.el.querySelector('[data-k="rows"]')!;
         this.note = this.el.querySelector('[data-k="note"]')!;
+        const button = (k: string) => this.el.querySelector(`[data-k="${k}"]`) as HTMLButtonElement;
+        button('hibernate').onclick = () => this.run({ cmd: 'hibernate' }, '');
+        button('wake').onclick = () => this.run({ cmd: 'wake' }, '');
         const style = document.createElement('style');
         style.textContent = `
           .row.visor { grid-template-columns: 62px 1fr 52px; align-items: center; height: auto; padding: 6px 0; row-gap: 6px; }
@@ -57,7 +62,10 @@ export class VisorPanel {
           .visor .st.warn { color: var(--warning); border-color: var(--warning); }
           .visor .st.idle { color: var(--ink-3); }
           .visor .msg.bad { color: var(--critical); }
-          .visor .msg:empty { display: none; }`;
+          .visor .msg:empty { display: none; }
+          .visor .server-line { display: flex; align-items: center; gap: 8px; font-size: 13px; padding-bottom: 8px;
+            border-bottom: 1px solid var(--grid); margin-bottom: 4px; }
+          .visor .server-line .ops { display: flex; gap: 4px; }`;
         document.head.appendChild(style);
     }
 
@@ -100,6 +108,16 @@ export class VisorPanel {
         this.states.delete(rank);
     }
 
+    // The whole process on or off the GPU (the server's "server" event, or the snapshot's hibernated flag).
+    setServer(m: { hibernated: boolean; ms?: number; reason?: string }) {
+        const chip = this.el.querySelector('[data-k="server-state"]')!;
+        chip.textContent = m.hibernated ? '休眠中 · GPU 0 MiB' : '在 GPU 上';
+        chip.className = `st ${m.hibernated ? 'idle' : 'ok'}`;
+        (this.el.querySelector('[data-k="hibernate"]') as HTMLButtonElement).disabled = m.hibernated;
+        (this.el.querySelector('[data-k="wake"]') as HTMLButtonElement).disabled = !m.hibernated;
+        if (m.ms !== undefined) this.say(`整台 server ${m.hibernated ? '休眠' : '喚醒'}（${m.reason ?? ''}），${m.ms.toFixed(0)} ms`);
+    }
+
     private say(text: string, bad = false) {
         this.note.textContent = text;
         this.note.className = `foot msg${bad ? ' bad' : ''}`;
@@ -107,8 +125,8 @@ export class VisorPanel {
 
     private async run(m: { cmd: string; rank?: number; [k: string]: unknown }, done: string) {
         const reply = await this.command(m);
-        if (reply.ok) this.say(done);
-        else this.say(`user ${m.rank ?? ''} ${m.cmd} 失敗：${reply.error}`, true);
+        if (reply.ok) { if (done) this.say(done); }
+        else this.say(`${m.rank !== undefined ? `user ${m.rank} ` : ''}${m.cmd} 失敗：${reply.error}`, true);
         return reply;
     }
 

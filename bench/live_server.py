@@ -46,13 +46,20 @@ SplatVisor: each user's session is managed like a small virtual machine of the G
                   next capture time has passed, it captures at once and shifts the user's times), so no keyframe
                   is lost. The source closes the old socket
                   (4004) if the browser has not left 10 s later; an unclaimed reservation expires after 30 s.
+  hibernation     the whole server process off the GPU (NVIDIA's cuda-checkpoint, driver 550+): `hibernate` (or
+                  --hibernate-after s with no running session) has the driver copy every GPU allocation of this
+                  process (the model, CUDA graphs, paused sessions' features) to host memory and release the GPU;
+                  the CPU side keeps serving the sockets. A user joining, a migration arriving or a command that
+                  needs the GPU wakes it first (`wake` by hand). Transparent to the code above, unlike suspend,
+                  which moves only one session's features and knows what they are.
   ws /migrate     server to server: {"event": "offer", ...} answered {"ok", "token"}, then the features in binary
                   chunks and {"event": "end"}, answered {"ok"}. Loopback only, as the server itself.
 
   python -O bench/live_server.py [--port 8765] [--host 127.0.0.1] [--static viewer/dist] [--log events.jsonl]
 (bench/live.sh starts it in the StreamSplat image with the GPU.)
 """
-import argparse, asyncio, concurrent.futures, http, io, json, math, mimetypes, secrets, sys, threading, time, urllib.parse
+import argparse, asyncio, concurrent.futures, http, io, json, math, mimetypes, os, secrets, shutil, sys, threading, time
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -192,6 +199,8 @@ class Server:
         self.last_served = -1
         self.epoch = now()
         self.log = open(args.log, "a") if args.log else None
+        self.hibernated, self.hibernations, self.last_busy = False, 0, now()  # SplatVisor: the process off the GPU
+        self.gpu_lock = None  # asyncio.Lock, made in main(): one hibernate or wake at a time
 
     # ---- GPU side ----
     def warm_up(self):
@@ -395,6 +404,12 @@ class Server:
 
     async def handle_user(self, socket):
         args = self.args
+        try:
+            await self.wake("user joined")
+        except ValueError as error:
+            print(f"{time.strftime('%H:%M:%S')} cannot wake: {error}", flush=True)
+            await socket.close(1011, "cannot wake the GPU")
+            return
         query = urllib.parse.parse_qs(urllib.parse.urlparse(socket.path).query)
         incoming = None
         if "resume" in query:  # live migration: the browser of a session another server sent here
@@ -543,6 +558,8 @@ class Server:
         user.idle = idle
         if not self.args.auto_suspend:
             return
+        if not idle:
+            await self.wake(f"user {user.rank} back")
         if idle and user.state == "running":
             await self.set_state(user, "suspended")
         elif not idle and user.state == "suspended":
@@ -672,6 +689,7 @@ class Server:
         """The destination side of a live migration."""
         token = None
         try:
+            await self.wake("migration arriving")
             offer = json.loads(await socket.recv())
             running = offer.get("state") == "running"
             if offer.get("event") != "offer" or offer.get("profile") not in PROFILES:
@@ -714,16 +732,86 @@ class Server:
         if self.pending.pop(token, None) is not None:
             print(f"{time.strftime('%H:%M:%S')} migration {token[:6]}: nobody came, reservation dropped", flush=True)
 
+    # ---- SplatVisor: the whole process off the GPU ----
+    async def toggle(self):
+        """cuda-checkpoint --toggle on this process: running <-> checkpointed (its GPU memory in host memory)."""
+        tool = shutil.which(self.args.cuda_checkpoint)
+        if tool is None:
+            raise ValueError(f"no {self.args.cuda_checkpoint} (NVIDIA/cuda-checkpoint; bench/live.sh mounts it from "
+                             "$CUDA_CHECKPOINT)")
+        process = await asyncio.create_subprocess_exec(tool, "--toggle", "--pid", str(os.getpid()),
+                                                       stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await process.communicate()
+        text = (out + err).decode().strip()
+        if process.returncode != 0 or text:
+            raise ValueError(f"cuda-checkpoint: {text or process.returncode}")
+
+    async def hibernate(self, reason):
+        """Moves this process's whole GPU state to host memory; only while no session is running."""
+        async with self.gpu_lock:
+            if self.hibernated:
+                return {"hibernated": True}
+            busy = [u.rank for u in self.users.values() if u.state in ("running", "migrating")]
+            if busy or self.pending:
+                raise ValueError(f"sessions {busy} are running" if busy else "a migration is arriving")
+            torch = self.engine.torch
+            reserved = torch.cuda.memory_reserved()
+            await self.on_gpu(torch.cuda.synchronize)  # the GPU thread is between updates and idle
+            start = now()
+            await self.toggle()
+            self.hibernated, self.hibernations = True, self.hibernations + 1
+            ms = (now() - start) * 1000
+        self.broadcast({"event": "server", "hibernated": True, "ms": ms, "reason": reason, "reserved": reserved})
+        print(f"{time.strftime('%H:%M:%S')} hibernated ({reason}): {ms:.0f} ms, {reserved / 2**20:.0f} MiB of tensors "
+              "plus the CUDA context off the GPU", flush=True)
+        return {"hibernated": True, "ms": ms, "reserved": reserved}
+
+    async def wake(self, reason):
+        if not self.hibernated:
+            return {"hibernated": False}
+        async with self.gpu_lock:
+            if not self.hibernated:
+                return {"hibernated": False}
+            start = now()
+            await self.toggle()
+            self.hibernated, self.last_busy = False, now()
+            ms = (now() - start) * 1000
+        self.broadcast({"event": "server", "hibernated": False, "ms": ms, "reason": reason})
+        print(f"{time.strftime('%H:%M:%S')} woke ({reason}): {ms:.0f} ms", flush=True)
+        return {"hibernated": False, "ms": ms}
+
+    async def auto_hibernate(self):
+        """--hibernate-after s: hibernates once no session has been running for s seconds."""
+        while True:
+            await asyncio.sleep(0.5)
+            busy = any(u.state in ("running", "migrating") for u in self.users.values()) or self.pending or self.jobs
+            if busy or self.hibernated:
+                self.last_busy = now() if busy else self.last_busy
+                continue
+            if now() - self.last_busy >= self.args.hibernate_after:
+                try:
+                    await self.hibernate(f"no running session for {self.args.hibernate_after:g} s")
+                except ValueError as error:
+                    print(f"{time.strftime('%H:%M:%S')} cannot hibernate: {error}", flush=True)
+                    self.last_busy = now()
+
     async def command(self, m):
         """One SplatVisor command (from /control or a user's own page). Returns the reply."""
         cmd, rank = m.get("cmd"), m.get("rank")
         user = self.users.get(rank) if isinstance(rank, int) else None
         reply = {"event": "reply", "id": m.get("id"), "cmd": cmd, "rank": rank, "ok": True}
         try:
+            if cmd not in ("list", "snapshots", "hibernate", "wake"):
+                await self.wake(f"command {cmd}")
             if cmd == "list":
                 reply["users"] = [self.state(u) for u in self.users.values()]
                 reply["load"], reply["service"] = self.load(), self.service_estimate
                 reply["gpu_allocated"] = self.engine.torch.cuda.memory_allocated()
+                reply["hibernated"], reply["hibernations"] = self.hibernated, self.hibernations
+            elif cmd == "hibernate":
+                reply.update(await self.hibernate("operator"))
+            elif cmd == "wake":
+                reply.update(await self.wake("operator"))
             elif cmd == "snapshots":
                 folder = Path(self.args.snapshots)
                 reply["snapshots"] = sorted(p.stem for p in folder.glob("*.pt")) if folder.is_dir() else []
@@ -763,7 +851,8 @@ class Server:
         self.controls[socket] = {"on": query.get("preview") == ["1"], "busy": False}
         await self.safe_send(socket, json.dumps({"event": "snapshot", "t": now(),
                                                  "users": [self.state(user) for user in self.users.values()],
-                                                 "load": self.load(), "profiles": PROFILES}))
+                                                 "load": self.load(), "profiles": PROFILES,
+                                                 "hibernated": self.hibernated}))
         try:
             async for message in socket:  # SplatVisor commands
                 if isinstance(message, bytes):
@@ -812,7 +901,10 @@ class Server:
     async def main(self):
         import websockets
         self.loop = asyncio.get_running_loop()
+        self.gpu_lock = asyncio.Lock()
         threading.Thread(target=self.gpu_loop, daemon=True).start()
+        if self.args.hibernate_after > 0:
+            asyncio.ensure_future(self.auto_hibernate())
         async with websockets.serve(self.handler, self.args.host, self.args.port, max_size=MAX_JPEG + 4096,
                                     compression=None, process_request=self.static, ping_interval=20, ping_timeout=60):
             print(f"{time.strftime('%H:%M:%S')} SplatServe on {self.args.host}:{self.args.port}: one update "
@@ -842,6 +934,9 @@ def main():
                         help="SplatVisor: admit users while the GPU is full, queued until running sessions make room")
     parser.add_argument("--auto-suspend", action=argparse.BooleanOptionalAction, default=True,
                         help="SplatVisor: suspend a session while its page is hidden, resume it when shown")
+    parser.add_argument("--hibernate-after", type=float, default=0,
+                        help="SplatVisor: seconds with no running session before the process leaves the GPU (0: never)")
+    parser.add_argument("--cuda-checkpoint", default="cuda-checkpoint", help="NVIDIA's cuda-checkpoint binary")
     parser.add_argument("--snapshots", default="outputs/live/snapshots", help="SplatVisor: where snapshots are saved")
     args = parser.parse_args()
     if args.allow_weight and args.policy != "wfq":

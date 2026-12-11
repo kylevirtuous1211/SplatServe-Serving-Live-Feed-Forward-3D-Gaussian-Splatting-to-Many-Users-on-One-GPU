@@ -95,6 +95,7 @@ SplatVisor gives each session the lifecycle a hypervisor gives a VM:
 | `--overcommit` | a user who does not fit waits in a queue instead of a 4001 refusal; the oldest waiting session starts when room frees | overcommit with admission |
 | snapshot / restore | the state and the last result are saved to `--snapshots`; restore loads them into any session and sends the picture at once | VM snapshot |
 | evict | closes the session (4003) | destroy |
+| hibernate / wake | the whole server process leaves the GPU: NVIDIA's `cuda-checkpoint` copies every GPU allocation (model, CUDA graphs, paused sessions) to host memory and releases the GPU, while the CPU side keeps the sockets; a user joining wakes it. `--hibernate-after s` does it when no session has run for s seconds | VM suspend (transparent, the whole machine) |
 | migrate | the session moves to another server process: the destination reserves room, the keyframe in flight finishes, the features are copied, and the browser reconnects there with a token; keyframe numbers and capture times continue | live migration (stop-and-copy) |
 
 Sessions that are paused, suspended or queued do not count in the admission load.
@@ -107,6 +108,10 @@ bash bench/splatctl.sh suspend 2             # also: pause, resume, evict, profi
 bash bench/splatctl.sh snapshot 0 demo       # then: snapshots, restore <rank> demo
 bash bench/splatctl.sh migrate 0 ws://127.0.0.1:8766   # to a second server (PORT=8766 NAME=splatserve-b bash bench/live.sh)
 ```
+
+Two levels of reclaiming GPU memory: suspend moves one session's 24.3 MiB and knows what it moves (application-aware); hibernate moves the whole process without the code knowing (transparent), about 2.7 GB including the CUDA context, and costs the next user a wake-up.
+Hibernation needs the `cuda-checkpoint` binary from [NVIDIA/cuda-checkpoint](https://github.com/NVIDIA/cuda-checkpoint) (`bin/x86_64_Linux`, driver 550 or newer): `CUDA_CHECKPOINT=/path/to/cuda-checkpoint bash bench/live.sh --hibernate-after 20`, then `bench/splatctl.sh hibernate|wake` by hand.
+Run on the host, the binary is refused (the server runs in a container's PID namespace), so live.sh mounts it into the container and the server toggles itself.
 
 Live migration is stop-and-copy because StreamSplat rewrites all of a session's features at every keyframe (pre-copy would send everything again), but nothing changes between two keyframes, so a copy that ends before the next capture loses none.
 The monitor offers 搬到… with `monitor.html?peers=ws://127.0.0.1:8766`.
@@ -121,6 +126,10 @@ The monitor offers 搬到… with `monitor.html?peers=ws://127.0.0.1:8766`.
   - no keyframe was lost (80 captures, 79 results, keyframe 0 has none) and results kept arriving 995–1010 ms apart;
   - a destination that cannot be reached leaves the session running where it was;
   - user.html follows a migration started from the monitor (real-GPU headless Chrome).
+- Hibernation, checked on 2026-12-11 (functional) on driver 595.91.07:
+  - with no running session for 10 s the server left the GPU in 1.1–1.3 s, and nvidia-smi listed no process (2704 MiB before);
+  - a user joining woke it in 0.77–0.82 s, and a paused session kept its state through hibernation (keyframes 1 to 30 with no new keyframe 0);
+  - hibernate is refused while a session runs; the monitor shows the server's state and has 整台休眠 / 喚醒.
 - Still to come: a registered measurement of resume time, memory returned and migration downtime under load.
 
 ## Browser viewer

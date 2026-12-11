@@ -152,6 +152,7 @@ function onEvent(m: any) {
             for (const u of m.users) visor.upsert(u);
             plannedLoad = m.load;
             if (m.profiles) void visor.refreshSnapshots();   // only the real server has SplatVisor
+            if (m.hibernated !== undefined) visor.setServer({ hibernated: m.hibernated });
             break;
         case 'admitted': addUser(m); visor.upsert(m); plannedLoad = m.load; break;
         case 'rejected': rejected++; plannedLoad = m.load; break;
@@ -164,6 +165,7 @@ function onEvent(m: any) {
             break;
         }
         case 'reply': visor.onReply(m); break;
+        case 'server': visor.setServer(m); break;
         case 'restored': break;   // the picture comes as the binary message that follows
         case 'config': {
             const u = users.get(m.rank);
