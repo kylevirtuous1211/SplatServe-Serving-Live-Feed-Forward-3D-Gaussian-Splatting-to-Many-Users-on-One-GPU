@@ -2404,8 +2404,8 @@ Step 0, 200 frames at 518x392 (n = 2):
 | `w50-392` r2 | 200 | 257.1 / 236.9, 1.169x | - | 14.30 | 7.44 | 23.27 |
 
 - Both untrimmed runs ran out of memory at frame 192, in the only condition run: the authors' setting, with every frame's outputs kept on the GPU, and PyTorch's default caching allocator.
-  At their peak they held 30.96 GB allocated, of which the cache at frame 191 was 19.6 GB, and 50.17 GB reserved on a 49,140 MiB card.
-  The plan estimated about 31 GB allocated at frame 200 and expected it to fit; the 30.96 GB is at frame 191, about 32 GB at frame 200 by R1's 0.112 GB per frame, so the allocated part came close, but the reserve reached the card's size.
+  At their peak they held 30.96 GB allocated, of which the cache at frame 191 was 19.6 GB, and 50.17 GB (47,842 MiB) reserved of the card's 49,140 MiB (51.53 GB).
+  The plan estimated about 31 GB allocated at frame 200 and expected it to fit; the 30.96 GB is at frame 191, about 32 GB at frame 200 by R1's 0.112 GB per frame, so the allocated part came close, but the reserve came within 1,298 MiB (1.36 GB) of the card's size.
   Why the allocator's reserve grew that far was not tested, nor whether the cache alone, without the kept outputs or with another allocator setting, would last 200 frames.
 - With the OOM, `full-392` has no frame 200 to set against table 8's 733 ms.
 
