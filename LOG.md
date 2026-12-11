@@ -2497,6 +2497,131 @@ About 20 minutes of GPU (the 21 timed runs about 18 minutes, the calibration 27 
 
 ---
 
+## G38 - CUT3R/TTT3R step 0 stopped at its bug checks with no timed run and no gate measured: at 512x384 the SDPA attention path's camera translation drifts 0.0092 from the authors' path within 12 frames, 2.2x the registered tolerance of 0.0042, while our step function matches the authors' code bitwise under both update rules at both resolutions
+
+**Question.**
+With the authors' CUT3R weights under TTT3R's code and both state update rules (`cut3r`, `ttt3r`), how long does one frame take on the RTX 6000 Ada, how much memory does it hold, and does the time stay flat as the sequence grows?
+Does CUT3R's own attention path (SDPA, `return_attn=False`) at 512x384 reproduce the three published speeds, what does TTT3R's path (`return_attn=True`) add, and do the two rules run equally fast?
+Registration two of plan `misty-painting-summit`, approved in plan mode on 2026-12-11.
+
+**Setup.**
+- Lane: exploratory (the learning lane).
+  The registration and its operational readings are in the runner header, committed before any number (902c9a1); the shared hygiene fix 1bd07e0 landed before any GPU run.
+- Borrowed, with the three published speeds the reproduction compares against, each from another GPU:
+  - StreamVGGT v2 (arXiv 2507.11539v2) table 7's CUT3R row: A800, 512x384, 99-102 ms per frame, 101 ms the primary reference, because it times the last frame at our resolution; table 8's 102.5 ms at frame 200 supports it;
+  - CUT3R (CVPR 2025, arXiv 2501.12387) table 4: 512x384, 17.00 FPS, about 59 ms per frame, GPU not stated;
+  - TTT3R (ICLR 2026, arXiv 2509.26645): 20 FPS, 50 ms per frame, frame by frame on an unnamed 48 GB GPU, "the same as CUT3R".
+  - The three disagree among themselves: 101 ms is 1.71x the 59 ms and 2.02x the 50 ms, and 59 ms is 1.18x the 50 ms.
+    CUT3R's table 2 (512x144, A100, 16.58 FPS) times a whole-sequence batch protocol and is listed only.
+  - Code: Inception3D/TTT3R @ edd6d8c; weights `cut3r_512_dpt_4_64.pth`, converted once offline into a plain state_dict (sha256 59dc706b05fc) and loaded with `weights_only=True`.
+- Data: G37's 200-frame KITTI-360 sequence at 512x384 (the authors') and 512x288 (ours), with no reset.
+- Arms, as registered, all B = 1, fp32 with autocast off, TF32 on as the authors' import sets it, our `step()` (`bench/cut3r_step.py`), outputs kept on the GPU:
+  - step 0, interleaved, 2 repeats: `cut3r-384-sdpa` (rule `cut3r`, `return_attn=False`: CUT3R's own SDPA path), `cut3r-384` (rule `cut3r`, `return_attn=True`: TTT3R's explicit-matmul path, its default) and `ttt3r-384` (rule `ttt3r`, `return_attn=True`);
+  - step 1, only if R1-R4 all hold: `cut3r-288`, `ttt3r-288` and `cut3r-288-sdpa`.
+- The gates, each in every repeat, and the path each reads:
+  - R1, `cut3r-384-sdpa` (SDPA): median model time of frames 10-200 at most 2.5 x 101 = 252.5 ms, applied exactly (the plan rounds it to 253); the ratios to 59 and 50 ms reported;
+  - R2, `cut3r-384-sdpa` (SDPA): time flatness, the median of frames 190-200 over that of frames 10-20, in 0.95-1.10;
+  - R3, `ttt3r-384` over `cut3r-384` (both `return_attn=True`): median time ratio at most 1.15;
+  - R4, `cut3r-384` (`return_attn=True`): median model time of frames 10-200 at most 2.5 x 50 = 125 ms.
+- Bug checks, where any failure exits 3 with no numbers, all at both resolutions on the same 12 frames:
+  - curope bound with no fallback warning; the converted weights loaded strictly, with no missing and no unexpected keys;
+  - `step()` against the authors' `inference_recurrent_lighter` under both rules, max relative difference at most 1e-5; positive controls, the two rules from frame 3 at least 1e-3 apart and a one-frame shift at least 1e-2;
+  - the SDPA path against the authors' `cut3r` path, within its own tolerance because the kernels differ: point map relative difference median at most 1e-3 and 99th percentile at most 1e-2, camera translation within 1e-3 of the trajectory's extent, rotation within 0.1 degree;
+  - no NaN, conf at least 1.
+- Operational readings, fixed in the header before any number: the SDPA relative difference is per pixel, |a - b| / |b| of the 3-vectors; the extent is the diagonal of the reference translations' bounding box; the rotation gap is the geodesic angle; R3 pairs repeats by number; "8 GB" is 8e9 bytes.
+- The machine: G36 (PR #34) found it about 14% slower back to back than at G16 under driver 595.112.07, with a code change ruled out and the driver not separated from other host changes.
+  The calibration against G36's `depthbf16` mean (13.56 updates/s, within 5%) is the standard for G37 and G38, and any absolute time here would not be comparable to entries before G36 without that caveat.
+- Calibration:
+  - The first attempt (11:35:31Z) had another project's process on the GPU and was redone, as registered, at 11:39:35Z, by which time the 1-minute load had risen from 1.2 to about 7.
+    It gave 12.81 updates/s, -5.5% from G36, outside 5%, so the runner did not start (exit 1, 11:40:07Z).
+  - The registration (S5) says only that a calibration more than 5% off does not start the run; it neither allows nor forbids a second one.
+    Following G21, whose second attempt ran after the host had quieted and G16's step 0 had come back within 5%, the operator ran the same command once more at 11:41:40Z, having decided beforehand to allow one retry only.
+    After another 10-minute quiet wait (11:41:48-11:51:38Z, load 1.2-3.2), it gave 13.03 updates/s, -3.9%, inside 5%.
+    Both values are in `checks/calibration.json`.
+    This choice was made after seeing a number, so it is named here: had the retry failed as well, G38 would not have started.
+  - With G37's 14.13 (+4.2%) at 10:32Z, three calibrations on one day span 12.81-14.13 updates/s (n = 3), 9.7 percentage points, nearly the width of the ±5% band.
+  - The idle SM clock was 210 MHz at both attempts (default clocks); no MPS daemon.
+- Run 2026-12-11 11:22:04-11:54:30Z at 100b768, not dirty; image `recon:05682bc-edd6d8c`, sha256:adddf97cd384; driver 595.112.07; TTT3R edd6d8c.
+  The first start, at 11:22:04Z, was stopped by the operator at 11:22:22Z before any GPU work and restarted with the same command, to record its exit code.
+- Contamination: only the first calibration attempt, kept in `_redo`; no timed run exists to be contaminated.
+
+**Command.**
+```
+bash experiments/stateful-recon/run_G38_cut3r-step0.sh           # resumable; here it stopped with exit 3, a failed bug check
+bash experiments/stateful-recon/run_G38_cut3r-step0.sh metrics   # re-derives outputs/stateful-recon/G38/metrics.json: R1-R4 missing, step 0 not reproduced
+python3 -m json.tool outputs/stateful-recon/G38/checks/equivalence.json   # every bug-check number below
+python3 -m json.tool outputs/stateful-recon/G38/checks/calibration.json   # both calibrations
+```
+
+**Result.**
+`metrics.json` holds no timed number: R1-R4 are missing and step 0 is not reproduced, because the bug checks failed before any timed run.
+
+Bug checks (12 frames; `checks/equivalence.json`, `checks/curope.json`, `checks/load_gpu.json`):
+
+| Check | 512x384 | 512x288 | Bound | Verdict |
+|---|---|---|---|---|
+| `step()` against `inference_recurrent_lighter`, rule `cut3r`, max relative difference | 0, bitwise | 0, bitwise | <= 1e-5 | pass |
+| The same, rule `ttt3r` | 0, bitwise | 0, bitwise | <= 1e-5 | pass |
+| Positive control, `cut3r` against `ttt3r` from frame 3 | 0.027-0.323 | 0.055-0.277 | >= 1e-3 | pass |
+| Positive control, one-frame shift | 0.154-0.852 | 0.151-0.851 | >= 1e-2 | pass |
+| SDPA path, point map relative difference, median | 1.91e-4 | 1.88e-4 | <= 1e-3 | pass |
+| SDPA path, point map relative difference, 99th percentile | 3.82e-3 | 3.17e-3 | <= 1e-2 | pass |
+| SDPA path, camera translation gap, max | **0.00921**, bound 0.00420 (extent 4.198) | 0.00258, bound 0.00374 (extent 3.736) | <= 1e-3 x extent | **fail** at 512x384 |
+| SDPA path, rotation gap, max | 0.075 degree | 0.057 degree | <= 0.1 degree | pass |
+| No NaN; smallest conf | yes; 1.0 | yes; 1.0 | conf >= 1 | pass |
+
+- curope: RoPE2D is bound to the compiled `.so`, and nothing was printed on import.
+  The strict load on the GPU found 1,248 tensors with no missing and no unexpected keys.
+- The one failure: at 512x384 the SDPA path's largest camera translation gap over the 12 frames is 2.2x its tolerance.
+  The other three SDPA statistics at 512x384, and all four at 512x288, are inside.
+- After the stop, by reading the code rather than by a new run: the comparison (`path_difference` in `bench/cut3r_step.py`) computes what the header registers, with the translation bound at 1e-3 of the reference translations' bounding-box diagonal.
+  `step()` takes its rule from its argument, not from `model.config`, so the SDPA arm ran the `cut3r` rule against the authors' `cut3r` path.
+- Before the run, a CPU run of the check on 4 frames, with curope's kernel transcribed into PyTorch, had the SDPA path within its tolerance (runner header); it covered no CUDA kernel and a third of the frames.
+
+**Null.**
+- Reproduction: table 7's CUT3R row (101 ms) first, with CUT3R's table 4 (59 ms) and TTT3R's 50 ms beside it; the same protocol on other GPUs.
+- The authors' numbers are the null for the reproduction only, never for our serving numbers.
+- The SDPA path: the authors' explicit-matmul `cut3r` path on the same frames.
+
+**Against the registered gates.**
+
+| Gate | Path | Threshold | Per repeat | Verdict |
+|---|---|---|---|---|
+| R1 | `cut3r-384-sdpa`, SDPA | median of frames 10-200 <= 252.5 ms | none | not measured |
+| R2 | `cut3r-384-sdpa`, SDPA | flatness in 0.95-1.10 | none | not measured |
+| R3 | `ttt3r-384` over `cut3r-384`, both `return_attn=True` | <= 1.15 | none | not measured |
+| R4 | `cut3r-384`, `return_attn=True` | median of frames 10-200 <= 125 ms | none | not measured |
+
+- R3 and R4 do not read the SDPA path, but the bug checks gate every timed run together, as registered, so none ran.
+- The reproduction is therefore neither established nor refuted.
+- What the registration says follows: a failed bug check gives no numbers, and with step 0 not reproduced CUT3R stays out of the server while the user decides the next step in plan mode.
+  The options for that decision: change the tolerance or the registration; first find the cause (how the translation gap grows frame by frame, which SDPA kernel is selected, what turning TF32 off does); or record the SDPA path's divergence as a result.
+  A rerun after a fix is a new entry under a new number, with the same thresholds.
+
+**Against the predictions registered in the runner header.**
+- P1-P6 are not tested: each reads timed runs, and none ran.
+- P5's equivalence is read over the 200 frames of each `cut3r-288-sdpa` and `cut3r-288` repeat pair; the 12-frame bug check at 512x288 is inside the tolerance, which is not that reading.
+
+**Cost.**
+About 2.3 minutes of GPU (three calibration runs of 46, 32 and 32 s, and the bug checks about 30 s) in 32 minutes of wall clock, most of it two 10-minute quiet waits and about 3 minutes waiting for another project's GPU process; the lab's own GPU, no charge.
+
+**What it does not show.**
+- Any speed or memory of CUT3R or TTT3R on this GPU: nothing was timed, so the three published speeds are neither reproduced nor contradicted.
+- Whether the SDPA divergence is a property of the kernels (fp32 with TF32, through a recurrent state that carries each frame's difference forward), a tolerance too tight for 512x384, or a bug in our check.
+  The reading above found no bug, but the per-frame growth of the gap, the kernel selected and the effect of TF32 were not measured.
+- Whether the divergence keeps growing beyond 12 frames, or reaches 512x288 over a longer sequence.
+
+**What survives.**
+- `step()` reproduces the authors' `inference_recurrent_lighter` frame by frame, bitwise, under both rules at both resolutions, and both positive controls clear their bounds by more than a factor of 10.
+- The converted weights load strictly, and curope runs its CUDA kernel.
+- The plan's step 6 needs exactly these, but by the registration no G38 number may be quoted until R1-R4 hold.
+- The SDPA path agrees with the authors' path on the point map (median 1.9e-4, 99th percentile 3.2e-3 to 3.8e-3) and on rotation (at most 0.075 degree); only the camera translation at 512x384 falls outside.
+
+**What it overturns.**
+Nothing: no claim in this log concerns CUT3R or TTT3R, and G38 produced no timed number, so it adds no row to the refuted-claims index.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
