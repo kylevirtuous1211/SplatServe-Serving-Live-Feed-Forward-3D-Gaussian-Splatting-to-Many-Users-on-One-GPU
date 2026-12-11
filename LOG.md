@@ -2549,7 +2549,8 @@ Registration two of plan `misty-painting-summit`, approved in plan mode on 2026-
     It gave 12.81 updates/s, -5.5% from G36, outside 5%, so the runner did not start (exit 1, 11:40:07Z).
   - The registration (S5) says only that a calibration more than 5% off does not start the run; it neither allows nor forbids a second one.
     Following G21, whose second attempt ran after the host had quieted and G16's step 0 had come back within 5%, the operator ran the same command once more at 11:41:40Z, having decided beforehand to allow one retry only.
-    After another 10-minute quiet wait (11:41:48-11:51:38Z, load 1.2-3.2), it gave 13.03 updates/s, -3.9%, inside 5%.
+    After another 10-minute quiet wait (11:41:48-11:51:38Z, load 0.9-7.0), it gave 13.03 updates/s, -3.9%, inside 5%.
+    The host had not quieted at once: the load peaked at 6.99 at 11:42:48Z, the level of the failed attempt, and stayed at 0.9-1.4 only from 11:46:08Z to the end of the wait; every sample stayed below 8, so the registered quiet rule held.
     Both values are in `checks/calibration.json`.
     This choice was made after seeing a number, so it is named here: had the retry failed as well, G38 would not have started.
   - With G37's 14.13 (+4.2%) at 10:32Z, three calibrations on one day span 12.81-14.13 updates/s (n = 3), 9.7 percentage points, nearly the width of the ±5% band.
