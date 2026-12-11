@@ -37,9 +37,9 @@ start_logs() {  # $1 dir: nvidia-smi every 0.2 s, CPU busy every s
   CPU=$!
 }
 SMI=; CPU=
-stop_logs() { [ -n "$SMI" ] && kill "$SMI" "$CPU" 2>/dev/null; wait $SMI $CPU 2>/dev/null; SMI=; CPU=; return 0; }
+stop_logs() { [ -n "$SMI" ] && kill "$SMI" "$CPU" 2>/dev/null; wait $SMI $CPU 2>/dev/null || true; SMI=; CPU=; return 0; }
 host_pid() {  # the python process inside container $1, as the host sees it
-  local init; init=$(docker inspect -f '{{.State.Pid}}' "$1"); ps --ppid "$init" -o pid= | head -1 | tr -d ' '
+  docker top "$1" -eo pid,args | awk '/python/ && !/docker-init/ {print $1; exit}'
 }
 start_server() {  # $1 dir, $2 name, $3 port, rest: live_server.py arguments
   local dir=$1 name=$2 port=$3; shift 3

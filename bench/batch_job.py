@@ -23,6 +23,7 @@ def main():
     parser.add_argument("--progress", default="outputs/live/batch_progress.jsonl")
     args = parser.parse_args()
     import imageio.v2 as iio, numpy as np, torch
+    torch.set_num_threads(2)  # a best-effort tenant: PyTorch's default (one thread per core) spins ~7 cores idle
     from PIL import Image
     from torchvision.io import encode_jpeg
     engine = live_server.Engine(args)
