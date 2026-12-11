@@ -2495,7 +2495,7 @@ About 20 minutes of GPU (the 21 timed runs about 18 minutes, the calibration 27 
 - Nothing in this log: it is the first measurement of StreamVGGT here.
 - Outside the log, the near-constant time of v1's figure 2 and v2's table 14, already withdrawn by the authors in issue #21, finds no support either (3.9 ms per cached frame).
 - The plan's estimate that the untrimmed 518x392 run fits on the card to frame 200: its allocated memory came close (30.96 GB at frame 191, about 32 GB at frame 200 by extrapolation, against about 31 GB at frame 200), but the run ran out of memory at frame 192.
-- Its own predictions P2 (in part), P3's peak, P4 and P5's a enter the refuted-claims index.
+- That estimate and its own predictions P2 (in part), P3's peak, P4 and P5's a enter the refuted-claims index.
 
 ---
 
@@ -2661,3 +2661,4 @@ Nothing: no claim in this log concerns CUT3R or TTT3R, and G38 produced no timed
 | `w50-392`'s peak at frame 200 is the resident set plus 5.5-6.5 GB (G37 P3) | G37 | Plus 7.44 GB in both repeats; its time held (1.17x table 8's 220 ms). The 392 arms keep every frame's outputs on the GPU, a likely source, not separated. |
 | A trimmed StreamVGGT cache, once full, runs within 10% of the untrimmed fit at frame W + 2 (G37 P4) | G37 | 6 of 10 runs within; W = 4 at +13.4% and +11.0%, W = 9 r1 at -13.4%, W = 16 r1 at -12.0%; none beyond 25%. t(W) excludes the trim by definition; the trim costs 1.06-12.56 ms, 1.3-6.0% of t(W). |
 | At 518x294, t(W) = a + b (W + 2) with a in 50-130 ms (G37 P5) | G37 | a = 49.8 ms, 0.2 ms below; b = 2.40 ms per frame and c(W), to the byte, held. |
+| The untrimmed StreamVGGT run at 518x392, the authors' setting, reaches frame 200 at about 31 GB allocated, within the 48 GB card (plan `misty-painting-summit`, memory bound) | G37 | Both repeats ran out of memory at frame 192: 30.96 GB allocated at frame 191 (about 32 GB at frame 200 by extrapolation) and 50.17 GB reserved; why the reserve grew that far was not tested. |
