@@ -60,6 +60,9 @@
 #
 # Usage: bash experiments/capacity/run_G36_driver-recheck.sh           (resumable)
 #        bash experiments/capacity/run_G36_driver-recheck.sh metrics   (re-derive outputs/capacity/G36/metrics.json)
+#        bash experiments/capacity/run_G36_driver-recheck.sh control   (post-hoc, after the registered run failed, not
+#        registered and no pass rule: step 0 at the tag's code against this commit's, interleaved, to tell a code
+#        change from the driver or the machine)
 set -u
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
@@ -200,8 +203,17 @@ for path in sorted((g / "stamps").glob("*.txt")):
                              "times": re.findall(r"^== (\w+) (\S+)$", text, re.M),
                              "loadavg_1min": [float(value) for value in re.findall(r"^loadavg (\S+)", text, re.M)]}
 metrics["stamps"] = stamps
+control = g / "control"
+if control.is_dir():
+    post = {code: {arm: step0([control / code / f"{arm}_r{rep}" for rep in (1, 2)], updates_per_s) for arm in ("fast", "depthbf16")}
+            for code in ("tag", "develop")}
+    post["develop_over_tag"] = {arm: mean(post["develop"][arm]["updates_per_s"]) / mean(post["tag"][arm]["updates_per_s"])
+                                for arm in ("fast", "depthbf16")}
+    post["tag_change_against_G16"] = {arm: mean(post["tag"][arm]["updates_per_s"]) / smoke["throughput"][arm]["published"] - 1
+                                      for arm in ("fast", "depthbf16")}
+    metrics["post_hoc_control"] = post
 metrics["loadavg_during_steps"] = {}  # 5 s samples while each step ran; a record, no pass rule
-for step, folder in {"pinned": "checks", "smoke": "smoke", "default": "default", "grid": "grid", "mps": "mps"}.items():
+for step, folder in {"pinned": "checks", "smoke": "smoke", "default": "default", "grid": "grid", "mps": "mps", "control": "control"}.items():
     path = g / folder / "loadavg.txt"
     rows = [line.split() for line in path.read_text().splitlines()] if path.exists() else []
     metrics["loadavg_during_steps"][step] = {"samples": len(rows),
@@ -228,6 +240,11 @@ for arm, points in grid["points"].items():
 print("default settings (vits):", default["updates_per_s"], "ratio to G23 vits", default["ratio_to_G23_vits"], "(report only)")
 print("MPS step 0:", {share: mps[share]["updates_per_s"] for share in ("100", "35")}, "ratio", mps.get("ratio"), "(report only)")
 print("pinned_upload_check passed:", metrics["pinned_upload_check"]["passed"])
+if "post_hoc_control" in metrics:
+    post = metrics["post_hoc_control"]
+    for arm in ("fast", "depthbf16"):
+        print(f"post-hoc control {arm}: tag {post['tag'][arm]['updates_per_s']}, develop {post['develop'][arm]['updates_per_s']} "
+              f"updates/s, develop/tag {post['develop_over_tag'][arm]:.3f}, tag against G16 {post['tag_change_against_G16'][arm]:+.1%} (not registered)")
 print("max 1-minute load during each step:", {step: entry["max_1min"] for step, entry in metrics["loadavg_during_steps"].items()})
 print("drivers seen:", sorted({driver for stamp in stamps.values() for driver in stamp["drivers"]}))
 for name, value in metrics["criterion"].items():
@@ -236,6 +253,34 @@ EOF
 }
 
 if [ "${1:-}" = metrics ]; then
+  report
+  exit
+fi
+if [ "${1:-}" = control ]; then
+  TREE=$G/control/tree
+  if [ ! -d "$TREE" ]; then
+    git worktree add -q --detach "$TREE" "$REFERENCE" || exit 1
+    ln -s "$(realpath --relative-to="$TREE" "$ROOT/third_party")" "$TREE/third_party"
+  fi
+  OUT=$G/control
+  check_no_mps
+  begin control "$G/control"
+  for rep in 1 2; do
+    for arm in fast depthbf16; do
+      flags=(--batch 1 $FAST_FLAGS)
+      [ "$arm" = depthbf16 ] && flags+=(--depth-bf16)
+      for code in tag develop; do
+        dir=$ROOT
+        [ "$code" = tag ] && dir=$TREE
+        (cd "$dir" && measure "$OUT/$code/${arm}_r$rep" contaminated --model streamsplat --no-compile --n 1 --period 0 \
+          --max-updates 20 --warmup 3 "${flags[@]}") || exit 1
+      done
+    done
+  done
+  check_runs '{"depth_bf16": false}' "$OUT"/{tag,develop}/fast_r?
+  check_runs '{"depth_bf16": true}' "$OUT"/{tag,develop}/depthbf16_r?
+  finish control
+  OUT=$G
   report
   exit
 fi
