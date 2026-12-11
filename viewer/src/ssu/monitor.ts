@@ -7,6 +7,7 @@
 // measure=<s> with expect=<n> for G28's measurement: starts once n pictures are drawn (measure.ts).
 import { sparkline, HISTORY, type Spark } from './sparkline';
 import type { SsuStats } from './ssu-apply';
+import { VisorPanel } from './visor-panel';
 import { measureConfig, environment, clearStats, snapshotStats, banner, report, guardVisibility, INTERRUPTED_TEXT, viewerQuery } from './measure';
 
 const params = new URLSearchParams(window.location.search);
@@ -51,6 +52,14 @@ const services: { t: number; s: number }[] = [];   // (server time, service / ba
 const memHistory: number[] = [];
 const memSpark = sparkline('var(--neutral-line)', 'auto', (v) => `${Math.round(v).toLocaleString()} MiB`, '個結果');
 $('mem-spark').appendChild(memSpark.el);
+
+// SplatVisor: session controls (pause, suspend, profile, snapshot, restore, evict) on the /control socket.
+const visor = new VisorPanel((m) => {
+    if (control?.readyState !== WebSocket.OPEN) return false;
+    control.send(JSON.stringify(m));
+    return true;
+}, colour);
+document.querySelector('aside')!.prepend(visor.el);
 
 function addUser(s: { rank: number; join: number; period: number; quality: number }) {
     if (users.has(s.rank)) return;
@@ -139,14 +148,26 @@ function onEvent(m: any) {
         case 'snapshot':
             for (const r of [...users.keys()]) removeUser(r);
             m.users.forEach(addUser);
+            for (const u of m.users) visor.upsert(u);
+            plannedLoad = m.load;
+            if (m.profiles) void visor.refreshSnapshots();   // only the real server has SplatVisor
+            break;
+        case 'admitted': addUser(m); visor.upsert(m); plannedLoad = m.load; break;
+        case 'rejected': rejected++; plannedLoad = m.load; break;
+        case 'left': removeUser(m.rank); visor.remove(m.rank); break;
+        case 'state': {
+            const u = users.get(m.rank);
+            if (u) { u.period = m.period; u.quality = m.quality; }
+            visor.upsert(m);
             plannedLoad = m.load;
             break;
-        case 'admitted': addUser(m); plannedLoad = m.load; break;
-        case 'rejected': rejected++; plannedLoad = m.load; break;
-        case 'left': removeUser(m.rank); break;
+        }
+        case 'reply': visor.onReply(m); break;
+        case 'restored': break;   // the picture comes as the binary message that follows
         case 'config': {
             const u = users.get(m.rank);
             if (u) { u.period = m.period; u.quality = m.quality; }
+            if (m.rank !== undefined) visor.upsert({ rank: m.rank, period: m.period, quality: m.quality });
             plannedLoad = m.load;
             break;
         }

@@ -9,7 +9,9 @@
 //
 // URL parameters: server=ws://localhost:8765 (the fake server, ssu/fake-server.mjs, or the real one),
 // source=camera|pattern, connect=1 to connect on load, measure=<s> for G28's measurement (measure.ts),
-// weight=<n> for the live server's weighted sharing (#28, with --policy wfq --allow-weight).
+// weight=<n> for the live server's weighted sharing (#28, with --policy wfq --allow-weight),
+// profile=S|M|L for the session's SplatVisor profile (bench/live_server.py). Outside a measurement the page
+// tells the server when it is hidden or shown ({"event":"idle"/"active"}), so the server can suspend it.
 import { sparkline, HISTORY } from './sparkline';
 import type { SsuStats } from './ssu-apply';
 import { measureConfig, environment, clearStats, snapshotStats, banner, report, guardVisibility, INTERRUPTED_TEXT, viewerQuery } from './measure';
@@ -261,14 +263,46 @@ function setConn(text: string, cls: '' | 'live' | 'wait' | 'bad') {
     $('conn').className = `chip ${cls}`;
 }
 
-const CLOSE_TEXT: Record<number, string> = { 1000: '已結束', 1011: 'server 出錯', 4001: 'server 已滿，被拒絕', 4002: 'weight 無效，被拒絕', 1006: '連線中斷' };
+const CLOSE_TEXT: Record<number, string> = { 1000: '已結束', 1011: 'server 出錯', 4001: 'server 已滿，被拒絕', 4002: '參數無效，被拒絕', 4003: '被管理者踢出', 1006: '連線中斷' };
+
+// SplatVisor: the session's state and profile, as the server reports them.
+const STATE_TEXT: Record<string, [string, '' | 'live' | 'wait' | 'bad', string]> = {
+    running: ['執行中', 'live', ''],
+    paused: ['已暫停', 'wait', '管理者暫停了這個工作階段：畫面停在最後一個結果，3D 狀態還在 GPU 上。'],
+    suspended: ['休眠中', 'wait', '這個工作階段在休眠：3D 狀態搬到 server 的主機記憶體，GPU 讓給別人。回到這個分頁就會恢復。'],
+    queued: ['排隊中', 'wait', 'GPU 目前滿了，輪到你時會自動開始。'],
+};
+let profile = params.get('profile') ?? 'M';
+let sessionState = '';
+function showState(state: string | undefined, p: string | undefined) {
+    if (p) { profile = p; for (const b of document.querySelectorAll<HTMLButtonElement>('#profile button')) b.classList.toggle('on', b.dataset.p === p); }
+    if (!state) return;
+    sessionState = state;
+    const [text, cls, note] = STATE_TEXT[state] ?? [state, 'wait', ''];
+    setConn(`user ${rank} · ${text}`, cls);
+    $('s-state').textContent = text;
+    $('state-note').textContent = note;
+    $('state-note').hidden = !note;
+}
+for (const b of document.querySelectorAll<HTMLButtonElement>('#profile button')) {
+    b.onclick = () => {
+        if (ws?.readyState === WebSocket.OPEN && rank >= 0) ws.send(JSON.stringify({ event: 'profile', profile: b.dataset.p }));
+        else showState(undefined, b.dataset.p);   // before connecting: the profile to ask for
+    };
+}
+showState(undefined, profile);
+document.addEventListener('visibilitychange', () => {
+    if (!MEASURE && ws?.readyState === WebSocket.OPEN && rank >= 0) ws.send(JSON.stringify({ event: document.hidden ? 'idle' : 'active' }));
+});
 
 function connect() {
     if (ws) return;
     setConn('連線中', 'wait');
     // weight=<n> is passed to the server (#28: with --policy wfq --allow-weight this user gets n shares of the GPU, G32)
     const weight = params.get('weight');
-    ws = new WebSocket(`${SERVER}/user${weight ? `?weight=${encodeURIComponent(weight)}` : ''}`);
+    const query = new URLSearchParams({ profile });
+    if (weight) query.set('weight', weight);
+    ws = new WebSocket(`${SERVER}/user?${query}`);
     ws.binaryType = 'arraybuffer';
     $('connect').textContent = '中斷';
 
@@ -282,8 +316,13 @@ function connect() {
             $('swatch').style.background = rank < 4 ? `var(--series-${rank + 1})` : 'var(--ink-2)';
             showConfig(m.period, m.quality);
             $('s-rank').textContent = String(rank);
+            showState(m.state ?? 'running', m.profile);
         } else if (m.event === 'config') {
             showConfig(m.period, m.quality);
+            showState(m.state, m.profile);
+        } else if (m.event === 'refused') {
+            $('state-note').textContent = `換規格失敗：${m.error === 'the GPU is full' ? 'GPU 已滿' : m.error}`;
+            $('state-note').hidden = false;
         } else if (m.event === 'capture') {
             captureTime.set(m.keyframe, performance.now());
             const jpeg = await captureJpeg();
@@ -292,7 +331,9 @@ function connect() {
     };
     ws.onclose = (e) => {
         setConn(CLOSE_TEXT[e.code] ?? `已關閉（${e.code}）`, e.code === 1000 ? '' : 'bad');
-        ws = null;
+        ws = null; rank = -1; sessionState = '';
+        $('s-state').textContent = '–';
+        $('state-note').hidden = true;
         $('connect').textContent = '連線';
         // the server may not be up yet; a refusal (4001 full, 4002 bad weight) would only repeat
         if (MEASURE && phase !== 'done' && e.code !== 4001 && e.code !== 4002) setTimeout(connect, 2000);
