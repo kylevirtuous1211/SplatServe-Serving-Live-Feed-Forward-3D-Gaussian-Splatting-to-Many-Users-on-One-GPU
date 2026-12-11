@@ -11,7 +11,7 @@
 import { mat4, vec3, type Mat4, type Vec3 } from 'wgpu-matrix';
 import type { Camera } from '../camera';
 
-const TURN = 0.006;          // radians per CSS pixel of drag
+const TURN = 0.004;          // radians per CSS pixel of drag
 const PITCH_MAX = 1.45;      // about 83 degrees
 const ZOOM_MIN = 0.5;
 const ZOOM_MAX = 10;
