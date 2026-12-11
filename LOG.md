@@ -2306,6 +2306,197 @@ Nothing. It extends G28: the CPU part G28 measured is now optional.
 
 ---
 
+## G37 - The released StreamVGGT reproduces v2's table 7 on the RTX 6000 Ada: memory grows 0.112 GB and time 3.9 ms per cached frame, and the fitted frame 40 takes 216-225 ms against 216; at our 518x294, a cache trimmed to frame 0 plus the latest W frames costs 68-80 ms per frame at W = 4 and 209-212 ms at W = 64, about 50 + 2.4 (W + 2) ms, while the untrimmed 518x392 cache runs out of memory at frame 192
+
+**Question.**
+How do the per-frame time and memory of the released StreamVGGT grow with the number of frames in its KV cache on the RTX 6000 Ada?
+In the authors' setting (518x392, one bf16 autocast over the sequence, three heads, outputs kept on the GPU, no trimming), does it reproduce v2's table 7?
+With the cache trimmed to frame 0 plus the latest W frames, what does one user's frame cost, and how much memory does each user hold?
+Registration one of plan `misty-painting-summit`, approved in plan mode on 2026-12-11.
+
+**Setup.**
+- Lane: exploratory (the learning lane).
+  The registration and its operational readings are in the runner header, committed before any number (88757a5).
+  Three fixes landed before any GPU run (08:45-08:47Z): 6ad578b (the metrics report each threshold's range and every run's reserved peak), 1bd07e0 (the guard that G36 has finished, and the GPU lock G37 and G38 share), 100b768 (the resident set no longer counts the profiled warm-up step's outputs).
+- Borrowed: StreamVGGT, arXiv 2507.11539v2 (2026-03-31), section 4.6.
+  Table 7 is the primary reference: on an A800 at 518x392 with FlashAttention-2, the last frame takes 63, 88, 120, 152, 184 and 216 ms at 1, 5, 10, 20, 30 and 40 frames, and memory grows 0.115 GB per frame.
+  Table 8 is a weaker one: frame 200 of 200 takes 733 ms untrimmed and 219-220 ms with 50-frame windows.
+  Code wzzheng/StreamVGGT @ 05682bc; weights `streamvggt/model.safetensors`, sha256 0ef9e440589d.
+- Data: the 64-frame KITTI-360 clip played back and forth to 200 frames, at 518x392 (the authors', the clip resized) and 518x294 (the server's 512x288 frame, resized bicubically).
+- Arms, as registered, all B = 1, bf16 autocast in one context over the sequence, `torch.inference_mode`, our `step()` (`bench/streamvggt_step.py`) after the equivalence check:
+  - step 0, the authors' setting: `full-392` (camera, depth and point heads, every frame's outputs kept on the GPU as `inference()` does, no trimming), 40 frames x 5 repeats (`full-392-40`, for R1 and R2) and 200 frames x 2 (R3); `w50-392`, the same with frame 0 plus the latest 50, 200 frames x 2 (table 8, reported only);
+  - step 1, only if R1-R3 all hold, the serving setting: `full-294` (camera and point heads, no outputs kept, no trimming) and `w4-294`, `w9-294`, `w16-294`, `w32-294`, `w64-294` (frame 0 plus the latest W), interleaved, 2 repeats of 200 frames.
+  - `full-294` is the matched control for each window arm: the same frames and the same `step()`, only the trimming differs.
+    Frames 1 to W + 1 have identical caches in both, an A/A floor.
+    Skipping the depth head is the serving setting, not the authors'.
+- Metrics: model time (CUDA events around the whole step, without upload and download), the aggregator alone (the paper does not say which it timed), wall time, trim time; peak allocated (reset every frame), reserved, cache bytes and the resident set after a 5-frame warm-up.
+  t(W), and likewise the aggregator, wall and trim figures, is the median of frames 100-200; c(W) is the cache bytes once the window is full.
+- Operational readings, fixed in the header before any number:
+  - The flash-only setting, `sdp_kernel(enable_flash=True, enable_math=False, enable_mem_efficient=False)`, wraps the aggregator alone.
+    Around the whole step it would stop every run in the camera head, which runs in fp32 with autocast off (`streamvggt.py:126`), while the flash kernel takes only fp16 and bf16; the DPT heads have no attention.
+    The authors' FA2 is the aggregator's attention, the one the SDPA check names, and the equivalence check runs `inference()` under the same flash-only aggregator.
+    The camera head keeps the default selection; the profiler found it on the fp32 memory-efficient kernel.
+    The user was told of this reading and did not object.
+  - Model time excludes the trimming; wall time covers the upload, `step()`, the trimming and the download of the point map, confidence and pose; trim time is timed on its own.
+  - Bounds stated as multiples are applied exactly: R2's are 157.5, 300 and 540 ms (the plan rounds the first to 158).
+    A GB is 1e9 bytes, and R3's t(40)/t(1) uses the fitted line.
+  - P4 compares t(W) with the same repeat's `full-294` fit over frames 5-200 at frame W + 2; N_m uses the run's resident set and largest transient; c(W) includes the camera cache.
+  - A contaminated run (another process on the GPU in its `smi.jsonl`) is rerun once; CPU load is not contamination.
+- The machine: G36 (PR #34) found it about 14% slower back to back than at G16 under driver 595.112.07, with a code change ruled out and the driver not separated from other host changes.
+  These are learning-lane numbers measured on that machine.
+  The calibration against G36 is their standard, and their absolute times are not comparable to entries before G36 without that caveat.
+- Hygiene and calibration (`bench/recon_lib.sh`): the 1-minute load stayed below 8 for the registered 10 minutes (10:22:11-10:32:01Z, load 0.3-1.0), no MPS daemon, idle SM clock 210 MHz (default clocks).
+  G16's step 0 (`depthbf16`, one user back to back) then ran at 14.13 updates/s against G36's `depthbf16` mean of 13.56, +4.2%, inside the registered 5%.
+- Bug checks (exit 3 on any failure) passed at 10:34:51Z, at both resolutions:
+  - `step()` in the authors' mode is bitwise equal to `inference()` on 12 frames (max relative difference 0 for pts3d, conf, depth and camera_pose); the one-frame shift gives 0.030-0.769 at 518x392 and 0.031-0.875 at 518x294 (bound >= 1e-2);
+  - W = 4 over 12 frames: all 7 trims correct, and dropping slot 0 on purpose fails every time;
+  - the profiler found global attention on the bf16 flash kernel; no NaN; smallest conf 1.0.
+- Run 2026-12-11 10:21:59-11:19:16Z: step 0 at 10:35-10:48Z (9 runs), step 1 at 10:49-11:19Z (12 runs), with a 15-minute wait for quiet CPU (10:51:26-11:06:07Z) after `w4-294_r1`.
+  Every `meta.json` is at 100b768, not dirty; image `recon:05682bc-edd6d8c`, sha256:adddf97cd384; driver 595.112.07; StreamVGGT 05682bc.
+- Contamination: none by the registered definition; `contaminated_runs` is empty, `_redo` and `_aborted` are empty, and `foreign_procs` is empty in all 21 runs.
+  `w4-294_r1` ran while two CPU-bound processes of another project raised the 1-minute load from 2.73 to 13.90.
+  CPU load is not contamination under the registration, so the run was kept and enters the metrics as it is: its t(W) is 79.6 ms against 67.7 in `w4-294_r2`, as G21 found CPU load can slow a run with an empty `foreign_procs`.
+  `full-294_r1` also ran slow in its first frames (load 2.44 at its start, no other GPU process): its A/A ratios are 0.71-0.93 against 0.99-1.05 in r2, and its fit's intercept 55.3 against 46.0 ms; the cause was not verified.
+
+**Command.**
+```
+bash experiments/stateful-recon/run_G37_streamvggt-step0.sh           # resumable; exit 2 at the gate, 3 on a failed bug check
+bash experiments/stateful-recon/run_G37_streamvggt-step0.sh metrics   # re-derives outputs/stateful-recon/G37/metrics.json and prints every number below
+python3 -m json.tool outputs/stateful-recon/G37/checks/calibration.json   # the calibration against G36
+python3 -m json.tool outputs/stateful-recon/G37/checks/equivalence.json   # the bug checks
+python3 -c 'import json,sys; w=json.load(open(sys.argv[1]))["step1"]["windows"]; [print(k, r, round(e["trim_ms"]/e["t_ms"], 3), round(e["wall_ms"]-e["t_ms"], 1)) for k in w for r, e in w[k].items()]' outputs/stateful-recon/G37/metrics.json   # trim time as a share of t(W), and wall minus t(W)
+```
+
+**Result.**
+
+Step 0, memory, `full-392-40` (n = 5; every value is identical in all five repeats):
+
+| | Measured | Table 7 |
+|---|---|---|
+| Peak allocated against frame, slope over frames 1-40 (R1) | 0.1124 GB per frame | 0.115 |
+| Cache per frame | 102,334,464 B, plus 262,144 B for the camera head | - |
+| Resident set after warm-up (fp32 weights 5.026 GB, plus the bf16 copies) | 6.863 GB | - |
+| Peak at frame 40 | 12.08 GB, the resident set plus 5.22 GB | 6.6 GB, definition not given |
+| Reserved, largest | 17.98 GB | - |
+
+Step 0, time, `full-392-40`: R2's linear fit of model time over frames 5-40, read at frames 1, 10 and 40 (ms; ratio to table 7):
+
+| Repeat | Frame 1 | Frame 10 | Frame 40 |
+|---|---|---|---|
+| r1 | 59.4 (0.94x) | 97.5 (0.81x) | 224.5 (1.04x) |
+| r2 | 73.4 (1.17x) | 106.3 (0.89x) | 215.7 (1.00x) |
+| r3 | 65.1 (1.03x) | 100.2 (0.83x) | 217.0 (1.00x) |
+| r4 | 70.9 (1.13x) | 104.6 (0.87x) | 217.0 (1.00x) |
+| r5 | 52.0 (0.83x) | 91.3 (0.76x) | 222.4 (1.03x) |
+| Table 7 | 63 | 120 | 216 |
+| R2's bound | 157.5 | 300 | 540 |
+
+- The raw per-frame model time over the five repeats is 1.19-1.39x table 7 at frame 1, 0.90-0.99x at 5, 0.76-0.91x at 10, 0.86-0.93x at 20, 0.95-0.99x at 30 and 0.98-1.08x at 40.
+- The aggregator alone is 0.84-1.02x, 0.65-0.72x, 0.58-0.72x, 0.72-0.79x, 0.84-0.86x and 0.88-0.97x at the same frames.
+
+Step 0, 200 frames at 518x392 (n = 2):
+
+| Run | Frames | Last frame, model / aggregator (ms) | R3's fit over frames 5-last: slope (ms per frame), R^2, t(40)/t(1) | Peak, largest (GB) | Peak minus resident, last frame (GB) | Reserved, largest (GB) |
+|---|---|---|---|---|---|---|
+| `full-392` r1 | 191, OOM at 192 | 884.3 / 863.2 | 3.905, 0.977, 3.34 | 30.96 | 24.09 | 50.17 |
+| `full-392` r2 | 191, OOM at 192 | 886.2 / 865.1 | 3.920, 0.975, 3.53 | 30.96 | 24.09 | 50.17 |
+| `w50-392` r1 | 200 | 257.6 / 236.3, 1.171x table 8's 220 | - | 14.30 | 7.44 | 23.27 |
+| `w50-392` r2 | 200 | 257.1 / 236.9, 1.169x | - | 14.30 | 7.44 | 23.27 |
+
+- Both untrimmed runs ran out of memory at frame 192, with 30.96 GB allocated at their peak and 50.17 GB reserved on a 49,140 MiB card.
+  The plan estimated about 31 GB allocated at frame 200 and expected it to fit; the allocated part matched, but the reserve reached the card's size.
+  Why the allocator's reserve grew that far was not tested.
+- With the OOM, `full-392` has no frame 200 to set against table 8's 733 ms.
+
+Step 1, 518x294 (n = 2 per arm, values for r1, r2):
+
+| W | t(W) (ms) | Aggregator (ms) | Wall (ms) | Trim (ms) | t(W) against `full-294`'s fit at W + 2 (P4) | A/A ratio, frames 1 to W + 1 | c(W) (GB) | N_c | N_m |
+|---|---|---|---|---|---|---|---|---|---|
+| 4 | 79.6, 67.7 | 64.9, 54.4 | 82.1, 70.2 | 1.06, 1.06 | +13.4%, +11.0% | 0.71, 1.04 | 0.386 | 10, 12 | 108 |
+| 9 | 71.5, 72.6 | 58.3, 59.1 | 74.8, 76.1 | 1.99, 1.99 | -13.4%, -1.2% | 0.74, 1.05 | 0.771 | 11, 11 | 54 |
+| 16 | 87.9, 86.4 | 75.1, 74.0 | 92.7, 91.1 | 3.33, 3.33 | -12.0%, -5.1% | 0.83, 0.99 | 1.311 | 9, 9 | 31 |
+| 32 | 129.5, 129.3 | 117.8, 117.7 | 137.3, 137.1 | 6.44, 6.44 | -7.2%, -1.3% | 0.85, 1.00 | 2.545 | 6, 6 | 16 |
+| 64 | 209.2, 211.7 | 197.8, 200.1 | 223.1, 225.8 | 12.56, 12.56 | -4.4%, +0.4% | 0.93, 1.02 | 5.014 | 3, 3 | 8 |
+
+- `full-294` completed 200 frames in both repeats; its fit over frames 5-200 has a slope of 2.475 and 2.499 ms per frame, an intercept of 55.3 and 46.0 ms, and R^2 0.965 and 0.969.
+  It stays below 900 ms at frame 200 in both repeats, so the largest cache length for the plan's step 7 is ">= 200 (bound)", not an optimum.
+  Its reserve reached 49.85 GB in both repeats.
+- Every window's c(W) equals (1 + W)(76,873,728 + 262,144) B to the byte, so a cached frame at 518x294 holds 76.9 MB plus 0.26 MB for the camera head.
+  The resident set after warm-up is 6.859 GB; the largest transient is 0.629 GB at W = 4, 9 and 16, 0.696 GB at 32 and 1.111 GB at 64.
+- The trim grows with W: 1.3-1.6% of t(W) at W = 4, 2.7-2.8% at 9, 3.8-3.9% at 16, 5.0% at 32 and 5.9-6.0% at 64.
+  Wall minus t(W), which holds the upload, normalisation, trim and download, is 2.4-2.5 ms at W = 4 and 14.0-14.1 ms at W = 64.
+- P5's fit of the mean t(W) over the two repeats against W + 2: a = 49.8 ms, b = 2.40 ms per frame, R^2 0.989.
+- How much a window moves the outputs, against `full-294` on frames 41-200 (identical in both repeats; every 8th pixel; translation in the pose encoding's units; not quality):
+
+| W | Point map relative difference, median | Translation gap, median | Translation gap, max |
+|---|---|---|---|
+| 4 | 0.210 | 0.320 | 0.962 |
+| 9 | 0.238 | 0.181 | 0.843 |
+| 16 | 0.247 | 0.223 | 0.723 |
+| 32 | 0.230 | 0.184 | 0.400 |
+| 64 | 0.112 | 0.056 | 0.177 |
+
+**Null.**
+- Reproduction: v2's table 7, the same protocol on another GPU; table 8 is reported only.
+- The authors' numbers are the null for the reproduction only, never for our serving numbers.
+- The windows: `full-294`, which differs from each window arm in the trimming alone; frames 1 to W + 1 give the A/A floor.
+
+**Against the registered gate (R1-R3 on `full-392`, each in every repeat).**
+- R1, memory slope in 0.09-0.14 GB per frame: **holds** (0.1124 in all 5 repeats; table 7 0.115, the cache alone 0.1026).
+- R2, fitted model time at frames 1, 10 and 40 within 157.5, 300 and 540 ms: **holds** (52.0-73.4, 91.3-106.3 and 215.7-224.5 ms over the 5 repeats).
+  Flag: r5's fit at frame 10 is 0.761x table 7, below 0.8x, which the registration marks "protocol may differ" and asks this entry to explain.
+  A missing component is ruled out: `step()` in the authors' mode is bitwise equal to `inference()` with all three heads, and global attention ran on the bf16 flash kernel.
+  The low ratio is local to frame 10: the same fit is 0.83x at frame 1 and 1.03x at frame 40, and in every repeat frame 10 has the lowest ratio of the three (0.76-0.89x) while frame 40 has 1.00-1.04x.
+  Table 7 rises 32 ms from frame 5 to frame 10 and then 32 ms every 10 frames, so a least-squares line through its own frames 5-40, fitted as R2 fits ours, also passes below its frame-10 entry.
+  Our reading: the protocol does not differ in what is timed, and table 7's frame-10 entry sits above its own trend, a pattern the plan had already marked as suspect; why table 7 steps there was not tested.
+- R3 on frames 5-191 (both repeats ran out of memory at frame 192, which the registration counts as no bug), R^2 >= 0.95, slope <= 9.8 ms per frame, t(40)/t(1) in 2.3-5.1: **holds** (R^2 0.975-0.977, slope 3.90-3.92, ratio 3.34-3.53; table 7's 3.9 ms and 3.43).
+- All three hold, so the released code reproduces table 7 under this protocol, and step 1 ran.
+  By the registration, later registrations may quote t(W) and c(W), and the plan's step 6 (StreamVGGT in the server) may be registered.
+
+**Against the predictions registered in the runner header.**
+- P1, R1 holds; per frame the cache grows by exactly 102.3 MB + 0.26 MB (392) and 76.9 MB + 0.26 MB (294); the peak at frame 40 is the resident set (about 6.8 GB) plus 4.5-5.5 GB: **holds** (102,334,464 + 262,144 B; 76,873,728 + 262,144 B; 6.86 + 5.22 GB).
+- P2, R2 and R3 hold, at 0.85-2.1x table 7: **refuted in part, on the fast side**.
+  R2 and R3 hold, and R3's slope is 1.00-1.01x table 7's and its t(40)/t(1) 0.97-1.03x.
+  But R2's fits are 0.76-1.17x, with frame 10 below 0.85x in 3 of 5 repeats (0.76, 0.81, 0.83) and frame 1 below it in r5 (0.83).
+- P3, `w50-392` takes 0.85-2.1x 220 ms at frame 200, with a peak of the resident set plus 5.5-6.5 GB: the time **holds** (1.169-1.171x); the peak is **refuted** (plus 7.44 GB in both repeats).
+  R1's slope is about 0.01 GB per frame above the cache's own 0.1026, and the 392 arms keep every frame's outputs on the GPU, as `inference()` does; that is a likely source of the difference, not separated.
+- P4, every window arm within 10% of `full-294`'s fit at frame W + 2: **refuted** (6 of 10 runs within; outside, W = 4 at +13.4% and +11.0%, W = 9 r1 at -13.4%, W = 16 r1 at -12.0%; none beyond 25%).
+  The r1 misses below the line come with their reference: `full-294_r1`'s fit sits about 9 ms above r2's at its intercept (55.3 against 46.0 ms), while the window arms' t(W) agree across repeats within 2.6 ms for W >= 9.
+  W = 4 lies above the line in both repeats, the quiet r2 included; why was not tested.
+  The registration does not fit together here: P4's risk note expects a miss beyond 25% to reveal the trim's copy cost, but t(W) is model time, which excludes the trimming by the header's own reading, so P4 cannot see that cost.
+  The trim is therefore reported on its own: 1.06 ms at W = 4 to 12.56 ms at W = 64, 1.3-6.0% of t(W).
+  Whether that calls for the audit's ring buffer (approach B) is for the user to decide; neither P4's ratio nor the trim's share comes near 25%.
+- P5, t(W) = a + b (W + 2) with a in 50-130 ms and b in 2-6 ms per frame, and c(W) = (1 + W)(73.3 MiB + 256 KiB): **refuted on a, by 0.2 ms** (a = 49.8 ms; b = 2.40 holds; R^2 0.989).
+  The fit uses the two repeats' mean t(W), which includes the CPU-loaded `w4-294_r1`.
+  c(W) **holds** to the byte at every W.
+- P6, no W with N_m < N_c: **holds** (N_c 3-12, N_m 8-108; N_m exceeds N_c at every W).
+  N_c uses G16's 0.89, calibrated on the server's back-to-back rate before G36's slowdown, and nothing here converts point clouds or streams, so it ranks the windows and is not a capacity.
+
+**Cost.**
+About 20 minutes of GPU (the 21 timed runs about 18 minutes, the calibration 27 s, the bug checks about 1 minute) in 57 minutes of wall clock, of which 10 minutes were the registered quiet wait and 15 minutes a wait for another project's CPU load; the lab's own GPU, no charge.
+
+**What it does not show.**
+- Quality: the output differences above say how far a window moves the outputs, not whether they get worse; quality is the plan's step 7, whose long-sequence data still needs approval.
+- Serving capacity: everything is B = 1, one process and at most 200 frames, with no point-cloud conversion or streaming.
+- Which components table 7 times: at frame 40 our whole step is 0.98-1.08x table 7 and the aggregator alone 0.88-0.97x; both meet the one-sided bound, and this run cannot tell which the authors timed.
+- Why the untrimmed runs' reserve reached about 50 GB with 31 GB allocated, and whether an allocator setting would let `full-392` reach frame 200.
+- Why `w4-294` sits 11-13% above `full-294`'s line in both repeats, and why `full-294_r1` started slow.
+- How much CPU load slowed `w4-294_r1` beyond the 79.6 against 67.7 ms seen; it was kept as registered, and every number that uses it (P4 at W = 4, P5's a, N_c at W = 4) carries it.
+
+**What survives.**
+- The released StreamVGGT at 05682bc reproduces v2 table 7's memory slope, its time slope and its level at frame 40 on this GPU under the registered protocol (n = 5 at 40 frames, n = 2 at 200).
+- At 518x294 the serving costs may be quoted by later registrations, with the machine caveat: one frame takes about 50 + 2.4 (W + 2) ms of model time plus a trim of 1-13 ms, and each user holds (1 + W) x 77.1 MB of cache.
+- Trimming to frame 0 plus the latest W frames is correct (7 of 7 trims in the bug check at both resolutions, with the dropped-slot control failing each time) and keeps the cache constant once the window is full.
+- An untrimmed cache does not last 200 frames at 518x392 on this card.
+
+**What it overturns.**
+- Nothing in this log: it is the first measurement of StreamVGGT here.
+- Outside the log, the near-constant time of v1's figure 2 and v2's table 14, already withdrawn by the authors in issue #21, finds no support either (3.9 ms per cached frame).
+- The plan's estimate that the untrimmed 518x392 run fits on the card to frame 200: its allocated memory matched (30.96 GB at frame 191 against about 31 GB), but the run ran out of memory at frame 192.
+- Its own predictions P2 (in part), P3's peak, P4 and P5's a enter the refuted-claims index.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
@@ -2339,3 +2530,7 @@ Nothing. It extends G28: the CPU part G28 measured is now optional.
 | Running the JPEG decode on its own thread keeps back-to-back StreamSplat at 0.97-1.02x pre-decoded frames (G30 P1) | G30 | 0.969x; with `--period 0` every release is at go, so the thread decodes ahead, yet its CPU time still slows the loop. |
 | Decoding each keyframe in the GPU loop on the CPU keeps the worst p95 within 0.05 s of pre-decoded frames (G30 P4, reported) | G30 | 0.11-0.76 s against 0.07 at 11-13 users: the inline decode's p99 is 31 ms; on a thread the tail matches. |
 | Capping the heavy user's process at 35% of the SMs costs 5-25% of the updates served with round-robin, and leaves the heavy user 2-5 updates/s against 4.5-5.5 (G31 P4) | G31 | 4.3% (15.1 against 15.8 /s); the heavy user got 5.1 /s under the cap and 5.8 under round-robin, all just outside in the cap's favour. |
+| StreamVGGT's released code runs at 0.85-2.1x v2's table 7 on the RTX 6000 Ada, with R2 and R3 holding (G37 P2) | G37 | R2 and R3 hold, but R2's fit at frame 10 is 0.76-0.89x table 7 in the 5 repeats (below 0.85 in 3) and at frame 1 0.83x in r5: faster than predicted where table 7 rises 32 ms from frame 5 to 10; frame 40 is 1.00-1.04x. |
+| `w50-392`'s peak at frame 200 is the resident set plus 5.5-6.5 GB (G37 P3) | G37 | Plus 7.44 GB in both repeats; its time held (1.17x table 8's 220 ms). The 392 arms keep every frame's outputs on the GPU, a likely source, not separated. |
+| A trimmed StreamVGGT cache, once full, runs within 10% of the untrimmed fit at frame W + 2 (G37 P4) | G37 | 6 of 10 runs within; W = 4 at +13.4% and +11.0%, W = 9 r1 at -13.4%, W = 16 r1 at -12.0%; none beyond 25%. t(W) excludes the trim by definition; the trim costs 1.06-12.56 ms, 1.3-6.0% of t(W). |
+| At 518x294, t(W) = a + b (W + 2) with a in 50-130 ms (G37 P5) | G37 | a = 49.8 ms, 0.2 ms below; b = 2.40 ms per frame and c(W), to the byte, held. |
