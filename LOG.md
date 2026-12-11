@@ -2306,7 +2306,7 @@ Nothing. It extends G28: the CPU part G28 measured is now optional.
 
 ---
 
-## G37 - The released StreamVGGT reproduces v2's table 7 on the RTX 6000 Ada: memory grows 0.112 GB and time 3.9 ms per cached frame, and the fitted frame 40 takes 216-225 ms against 216; at our 518x294, a cache trimmed to frame 0 plus the latest W frames costs 68-80 ms per frame at W = 4 and 209-212 ms at W = 64, about 50 + 2.4 (W + 2) ms, while the untrimmed 518x392 cache runs out of memory at frame 192
+## G37 - The released StreamVGGT reproduces v2's table 7 on the RTX 6000 Ada: memory grows 0.112 GB and time 3.9 ms per cached frame, and the fitted frame 40 takes 216-225 ms against 216; at our 518x294, a cache trimmed to frame 0 plus the latest W frames costs 68-80 ms per frame at W = 4 and 209-212 ms at W = 64, about 50 + 2.4 (W + 2) ms, while the authors' untrimmed 518x392 setting (every frame's outputs kept on the GPU, the default allocator) runs out of memory at frame 192 with 31 GB allocated and 50 GB reserved
 
 **Question.**
 How do the per-frame time and memory of the released StreamVGGT grow with the number of frames in its KV cache on the RTX 6000 Ada?
@@ -2403,9 +2403,10 @@ Step 0, 200 frames at 518x392 (n = 2):
 | `w50-392` r1 | 200 | 257.6 / 236.3, 1.171x table 8's 220 | - | 14.30 | 7.44 | 23.27 |
 | `w50-392` r2 | 200 | 257.1 / 236.9, 1.169x | - | 14.30 | 7.44 | 23.27 |
 
-- Both untrimmed runs ran out of memory at frame 192, with 30.96 GB allocated at their peak and 50.17 GB reserved on a 49,140 MiB card.
-  The plan estimated about 31 GB allocated at frame 200 and expected it to fit; the allocated part matched, but the reserve reached the card's size.
-  Why the allocator's reserve grew that far was not tested.
+- Both untrimmed runs ran out of memory at frame 192, in the only condition run: the authors' setting, with every frame's outputs kept on the GPU, and PyTorch's default caching allocator.
+  At their peak they held 30.96 GB allocated, of which the cache at frame 191 was 19.6 GB, and 50.17 GB reserved on a 49,140 MiB card.
+  The plan estimated about 31 GB allocated at frame 200 and expected it to fit; the 30.96 GB is at frame 191, about 32 GB at frame 200 by R1's 0.112 GB per frame, so the allocated part came close, but the reserve reached the card's size.
+  Why the allocator's reserve grew that far was not tested, nor whether the cache alone, without the kept outputs or with another allocator setting, would last 200 frames.
 - With the OOM, `full-392` has no frame 200 to set against table 8's 733 ms.
 
 Step 1, 518x294 (n = 2 per arm, values for r1, r2):
@@ -2487,12 +2488,13 @@ About 20 minutes of GPU (the 21 timed runs about 18 minutes, the calibration 27 
 - The released StreamVGGT at 05682bc reproduces v2 table 7's memory slope, its time slope and its level at frame 40 on this GPU under the registered protocol (n = 5 at 40 frames, n = 2 at 200).
 - At 518x294 the serving costs may be quoted by later registrations, with the machine caveat: one frame takes about 50 + 2.4 (W + 2) ms of model time plus a trim of 1-13 ms, and each user holds (1 + W) x 77.1 MB of cache.
 - Trimming to frame 0 plus the latest W frames is correct (7 of 7 trims in the bug check at both resolutions, with the dropped-slot control failing each time) and keeps the cache constant once the window is full.
-- An untrimmed cache does not last 200 frames at 518x392 on this card.
+- In the authors' setting at 518x392 (every frame's outputs kept on the GPU, the default allocator), the untrimmed run does not reach frame 200 on this card: both repeats ran out of memory at frame 192 with 31 GB allocated and 50 GB reserved.
+  Whether the cache alone would last 200 frames was not tested.
 
 **What it overturns.**
 - Nothing in this log: it is the first measurement of StreamVGGT here.
 - Outside the log, the near-constant time of v1's figure 2 and v2's table 14, already withdrawn by the authors in issue #21, finds no support either (3.9 ms per cached frame).
-- The plan's estimate that the untrimmed 518x392 run fits on the card to frame 200: its allocated memory matched (30.96 GB at frame 191 against about 31 GB), but the run ran out of memory at frame 192.
+- The plan's estimate that the untrimmed 518x392 run fits on the card to frame 200: its allocated memory came close (30.96 GB at frame 191, about 32 GB at frame 200 by extrapolation, against about 31 GB at frame 200), but the run ran out of memory at frame 192.
 - Its own predictions P2 (in part), P3's peak, P4 and P5's a enter the refuted-claims index.
 
 ---
