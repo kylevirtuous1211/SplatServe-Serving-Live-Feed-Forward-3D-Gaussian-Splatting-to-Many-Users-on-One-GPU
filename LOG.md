@@ -2554,6 +2554,8 @@ Registration two of plan `misty-painting-summit`, approved in plan mode on 2026-
     The host had not quieted at once: the load peaked at 6.99 at 11:42:48Z, the level of the failed attempt, and stayed at 0.9-1.4 only from 11:46:08Z to the end of the wait; every sample stayed below 8, so the registered quiet rule held.
     Both values are in `checks/calibration.json`.
     This choice was made after seeing a number, so it is named here: had the retry failed as well, G38 would not have started.
+    G38's only result, the SDPA bug check, compares two paths' outputs on the same frames and does not depend on the calibration's speed, so the retry does not change it.
+    Whether a calibration may be retried when G38 is rerun under a new number is for the user to decide in plan mode; the three calibrations on one day span nearly the whole ±5% band (below).
   - With G37's 14.13 (+4.2%) at 10:32Z, three calibrations on one day span 12.81-14.13 updates/s (n = 3), 9.7 percentage points, nearly the width of the ±5% band.
   - The idle SM clock was 210 MHz at both attempts (default clocks); no MPS daemon.
 - Run 2026-12-11 11:22:04-11:54:30Z at 100b768, not dirty; image `recon:05682bc-edd6d8c`, sha256:adddf97cd384; driver 595.112.07; TTT3R edd6d8c.
