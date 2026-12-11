@@ -2510,7 +2510,7 @@ About 20 minutes of GPU (the 21 timed runs about 18 minutes, the calibration 27 
 
 ---
 
-## G38 - CUT3R/TTT3R step 0 stopped at its bug checks with no timed run and no gate measured: at 512x384 the SDPA attention path's camera translation drifts 0.0092 from the authors' path within 12 frames, 2.2x the registered tolerance of 0.0042, while our step function matches the authors' code bitwise under both update rules at both resolutions
+## G38 - CUT3R/TTT3R step 0 stopped at its bug checks with no timed run and no gate measured: at 512x384 the SDPA attention path's camera translation differs from the authors' path by up to 0.0092 over 12 frames, 2.2x the registered tolerance of 0.0042, while our step function matches the authors' code bitwise under both update rules at both resolutions
 
 **Question.**
 With the authors' CUT3R weights under TTT3R's code and both state update rules (`cut3r`, `ttt3r`), how long does one frame take on the RTX 6000 Ada, how much memory does it hold, and does the time stay flat as the sequence grows?
@@ -2611,7 +2611,7 @@ Bug checks (12 frames; `checks/equivalence.json`, `checks/curope.json`, `checks/
 - R3 and R4 do not read the SDPA path, but the bug checks gate every timed run together, as registered, so none ran.
 - The reproduction is therefore neither established nor refuted.
 - What the registration says follows: a failed bug check gives no numbers, and with step 0 not reproduced CUT3R stays out of the server while the user decides the next step in plan mode.
-  The options for that decision: change the tolerance or the registration; first find the cause (how the translation gap grows frame by frame, which SDPA kernel is selected, what turning TF32 off does); or record the SDPA path's divergence as a result.
+  The options for that decision: change the tolerance or the registration; first find the cause (the translation gap frame by frame, which SDPA kernel is selected, what turning TF32 off does); or record the SDPA path's divergence as a result.
   A rerun after a fix is a new entry under a new number, with the same thresholds.
 
 **Against the predictions registered in the runner header.**
@@ -2624,8 +2624,8 @@ About 2.3 minutes of GPU (three calibration runs of 46, 32 and 32 s, and the bug
 **What it does not show.**
 - Any speed or memory of CUT3R or TTT3R on this GPU: nothing was timed, so the three published speeds are neither reproduced nor contradicted.
 - Whether the SDPA divergence is a property of the kernels (fp32 with TF32, through a recurrent state that carries each frame's difference forward), a tolerance too tight for 512x384, or a bug in our check.
-  The reading above found no bug, but the per-frame growth of the gap, the kernel selected and the effect of TF32 were not measured.
-- Whether the divergence keeps growing beyond 12 frames, or reaches 512x288 over a longer sequence.
+  The reading above found no bug, but the gap frame by frame (only its maximum was recorded), the kernel selected and the effect of TF32 were not measured.
+- Whether the gap grows with the number of frames, or reaches 512x288 over a longer sequence.
 
 **What survives.**
 - `step()` reproduces the authors' `inference_recurrent_lighter` frame by frame, bitwise, under both rules at both resolutions, and both positive controls clear their bounds by more than a factor of 10.
