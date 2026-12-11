@@ -38,7 +38,8 @@ async def user(index, args, frames, results):
     import websockets
     record = results[index] = {"admitted": None, "captures": 0, "results": [], "errors": [], "rejected": False}
     await asyncio.sleep(index * args.stagger)
-    deadline = time.time() + args.duration
+    deadline = record["t_connect"] = time.time()
+    deadline += args.duration
     url, query = args.url, ""
     while url is not None and time.time() < deadline:
         target, url = url, None
@@ -66,6 +67,7 @@ async def user(index, args, frames, results):
                         if record["admitted"] is not None and not event.get("migrated"):
                             record["errors"].append("admitted twice")
                         record["admitted"] = event
+                        record.setdefault("t_admitted", time.time())
                         if event.get("migrated"):
                             record["migrations"][-1]["admitted"] = time.time()
                     elif event["event"] == "capture":
