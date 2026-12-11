@@ -6,6 +6,7 @@
   python bench/splatctl.py snapshot <rank> [name]
   python bench/splatctl.py restore <rank> <name>
   python bench/splatctl.py snapshots
+  python bench/splatctl.py migrate <rank> ws://127.0.0.1:8766 [--public ws://...]   live migration to another server
 
 It sends one command on /control and prints the server's reply (exit 1 when the server refuses it).
 bench/splatctl.sh runs it in the StreamSplat image, which has the websockets package.
@@ -33,6 +34,13 @@ def show(reply):
         for u in sorted(reply["users"], key=lambda u: u["rank"]):
             print(f"{u['rank']:>4}  {u['state']:<9} {u['profile']:<7} {u['period']:>5.2f}s {u['weight']:>6.1f} "
                   f"{u['quality']:>5.1f}dB  {'yes' if u['idle'] else 'no ':<4}  {u['state_bytes'] / 2**20:.1f} MiB")
+    elif reply.get("cmd") == "migrate" and reply.get("ok"):
+        t = reply["times"]
+        ms = lambda a, b: (t[b] - t[a]) * 1000
+        print(f"migrated user {reply['rank']}: {reply['bytes'] / 2**20:.1f} MiB; keyframe in flight finished "
+              f"{ms('start', 'quiet'):.0f} ms, packed {ms('quiet', 'packed'):.0f} ms, destination reserved "
+              f"{ms('packed', 'reserved'):.0f} ms, copied and loaded {ms('reserved', 'copied'):.0f} ms; "
+              f"total {ms('start', 'copied'):.0f} ms")
     elif reply.get("cmd") == "snapshots" and reply.get("ok"):
         print("\n".join(reply["snapshots"]) or "(none)")
     else:
@@ -43,9 +51,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--server", default="ws://127.0.0.1:8765")
     parser.add_argument("cmd", choices=["list", "pause", "resume", "suspend", "evict", "profile", "snapshot",
-                                        "restore", "snapshots"])
+                                        "restore", "snapshots", "migrate"])
     parser.add_argument("rank", nargs="?", type=int)
-    parser.add_argument("arg", nargs="?", help="the profile (S, M, L) or the snapshot's name")
+    parser.add_argument("arg", nargs="?", help="the profile (S, M, L), the snapshot's name or the destination server")
+    parser.add_argument("--public", help="migrate: the destination's URL as the browser reaches it, if not the same")
     args = parser.parse_args()
     message = {"cmd": args.cmd}
     if args.cmd not in ("list", "snapshots"):
@@ -56,6 +65,8 @@ def main():
         message["profile"] = args.arg
     elif args.cmd in ("snapshot", "restore") and args.arg:
         message["name"] = args.arg
+    elif args.cmd == "migrate":
+        message["to"], message["public"] = args.arg, args.public
     reply = asyncio.run(call(args.server, message))
     show(reply)
     sys.exit(0 if reply.get("ok") else 1)

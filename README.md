@@ -95,6 +95,7 @@ SplatVisor gives each session the lifecycle a hypervisor gives a VM:
 | `--overcommit` | a user who does not fit waits in a queue instead of a 4001 refusal; the oldest waiting session starts when room frees | overcommit with admission |
 | snapshot / restore | the state and the last result are saved to `--snapshots`; restore loads them into any session and sends the picture at once | VM snapshot |
 | evict | closes the session (4003) | destroy |
+| migrate | the session moves to another server process: the destination reserves room, the keyframe in flight finishes, the features are copied, and the browser reconnects there with a token; keyframe numbers and capture times continue | live migration (stop-and-copy) |
 
 Sessions that are paused, suspended or queued do not count in the admission load.
 Commands come from the monitor's 工作階段 panel, from the user's own page (profile, idle), or from the CLI:
@@ -104,14 +105,23 @@ bash bench/live.sh --overcommit --static viewer/dist
 bash bench/splatctl.sh list                  # state, profile, period, weight, quality, feature bytes per session
 bash bench/splatctl.sh suspend 2             # also: pause, resume, evict, profile <rank> S|M|L
 bash bench/splatctl.sh snapshot 0 demo       # then: snapshots, restore <rank> demo
+bash bench/splatctl.sh migrate 0 ws://127.0.0.1:8766   # to a second server (PORT=8766 NAME=splatserve-b bash bench/live.sh)
 ```
+
+Live migration is stop-and-copy because StreamSplat rewrites all of a session's features at every keyframe (pre-copy would send everything again), but nothing changes between two keyframes, so a copy that ends before the next capture loses none.
+The monitor offers 搬到… with `monitor.html?peers=ws://127.0.0.1:8766`.
 
 - Checked on 2026-12-11 (functional, not a measurement) with 3 headless users, the CLI, 26 idle connections and the two pages in real-GPU headless Chrome:
   - pause and suspend dropped the planned load from 0.12 to 0.04, and suspend lowered allocated GPU memory from 1311 to 1286 MiB;
   - profile L gave a 0.5 s period and 20.3 dB; a 28.2 MB snapshot restored as a 2.07 MB picture;
   - with `--overcommit`, 19 sessions ran and 7 queued; an idle user was suspended and the first queued one started; a running user leaving started the next;
   - the server logged no traceback.
-- Still to come: live migration of a session between two server processes, and a registered measurement of resume time, memory returned and migration downtime.
+- Live migration, checked on 2026-12-11 (functional) with two servers on the same GPU and `probes/live_client.py`:
+  - one session moved back and forth 14 times: 24.3 MiB each, 48–108 ms from the command to the features loaded at the destination, the browser reconnected 2–6 ms after the event;
+  - no keyframe was lost (80 captures, 79 results, keyframe 0 has none) and results kept arriving 995–1010 ms apart;
+  - a destination that cannot be reached leaves the session running where it was;
+  - user.html follows a migration started from the monitor (real-GPU headless Chrome).
+- Still to come: a registered measurement of resume time, memory returned and migration downtime under load.
 
 ## Browser viewer
 

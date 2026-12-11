@@ -13,6 +13,8 @@ const STATE_TEXT: Record<string, [string, string]> = {
     paused: ['暫停', 'warn'],
     suspended: ['休眠', 'idle'],
     queued: ['排隊中', 'warn'],
+    migrating: ['搬移中', 'warn'],
+    migrated: ['已搬走', 'idle'],
 };
 
 export class VisorPanel {
@@ -25,7 +27,9 @@ export class VisorPanel {
     private readonly note: HTMLElement;
     private readonly list: HTMLElement;
 
-    constructor(private readonly send: (m: object) => boolean, private readonly colour: (rank: number) => string) {
+    // peers: other servers' ws:// URLs a session may be migrated to (monitor.html?peers=ws://...,ws://...)
+    constructor(private readonly send: (m: object) => boolean, private readonly colour: (rank: number) => string,
+                private readonly peers: string[] = []) {
         this.el = document.createElement('div');
         this.el.className = 'panel visor';
         this.el.innerHTML = `
@@ -36,7 +40,7 @@ export class VisorPanel {
               <div class="row visor head"><span>使用者</span><span>狀態</span><span>規格</span></div>
             </div>
             <div class="foot msg" data-k="note"></div>
-            <div class="foot">像管理虛擬機一樣管理每位使用者。規格 S / M / L：每 2 / 1 / 0.5 秒一個 keyframe。暫停：不再取 keyframe，狀態留在 GPU；休眠：狀態搬到主機記憶體、GPU 記憶體還回去；快照可以還原到任何一位使用者。</div>
+            <div class="foot">像管理虛擬機一樣管理每位使用者。規格 S / M / L：每 2 / 1 / 0.5 秒一個 keyframe。暫停：不再取 keyframe，狀態留在 GPU；休眠：狀態搬到主機記憶體、GPU 記憶體還回去；快照可以還原到任何一位使用者；搬移：整個工作階段連同 3D 狀態搬到另一個 server，瀏覽器自動跟過去。</div>
           </div>`;
         this.list = this.el.querySelector('[data-k="rows"]')!;
         this.note = this.el.querySelector('[data-k="note"]')!;
@@ -121,6 +125,7 @@ export class VisorPanel {
             <button data-k="suspend"${s.state === 'suspended' ? ' disabled' : ''} title="狀態搬到主機記憶體">休眠</button>
             <button data-k="snap" title="存下目前的 3D 狀態">快照</button>
             <select data-k="restore" title="把快照還原到這位使用者"><option value="">還原…</option>${this.snapshots.map((n) => `<option>${n}</option>`).join('')}</select>
+            ${this.peers.length ? `<select data-k="migrate" title="live migration：搬到另一個 server"><option value="">搬到…</option>${this.peers.map((p) => `<option>${p}</option>`).join('')}</select>` : ''}
             <button data-k="evict" title="中斷這位使用者">踢出</button>
           </span>`;
         const q = (k: string) => row.querySelector(`[data-k="${k}"]`) as HTMLElement;
@@ -134,6 +139,16 @@ export class VisorPanel {
         (q('profile') as HTMLSelectElement).onchange = (e) => {
             const p = (e.target as HTMLSelectElement).value;
             void this.run({ cmd: 'profile', rank, profile: p }, `user ${rank} 改成規格 ${p}`).then((r) => { if (!r.ok) this.draw(rank); });
+        };
+        const migrate = q('migrate') as HTMLSelectElement | null;
+        if (migrate) migrate.onchange = async () => {
+            const to = migrate.value;
+            if (!to) return;
+            const reply = await this.run({ cmd: 'migrate', rank, to }, '');
+            if (reply.ok) {
+                const t = reply.times, ms = (a: string, b: string) => ((t[b] - t[a]) * 1000).toFixed(0);
+                this.say(`user ${rank} 搬到 ${to.replace(/^wss?:\/\//, '')}：${(reply.bytes / 2 ** 20).toFixed(1)} MiB，共 ${ms('start', 'copied')} ms（等手上的 keyframe ${ms('start', 'quiet')} ms、複製與載入 ${ms('reserved', 'copied')} ms）`);
+            } else this.draw(rank);
         };
         (q('restore') as HTMLSelectElement).onchange = (e) => {
             const name = (e.target as HTMLSelectElement).value;

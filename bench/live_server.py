@@ -37,11 +37,22 @@ SplatVisor: each user's session is managed like a small virtual machine of the G
                   session is suspended and resumed when it comes back.
   snapshots       a session's cached features and its last SSU1 result, saved under --snapshots; restoring one into
                   a session shows that result and continues streaming from that state.
+  live migration  `migrate` moves a session to another server process (`to`, a ws:// URL): the destination admits
+                  it first (a reservation that counts in its load), the session stops asking for keyframes and
+                  finishes the one in flight, its cached features are copied (stop-and-copy: StreamSplat rewrites
+                  all of them at every keyframe, so pre-copy would resend everything, but nothing changes between
+                  two keyframes), and the browser gets {"event": "migrate", "url", "token"} and reconnects to
+                  <url>/user?resume=<token>. The destination continues the keyframe numbers and capture times (if the
+                  next capture time has passed, it captures at once and shifts the user's times), so no keyframe
+                  is lost. The source closes the old socket
+                  (4004) if the browser has not left 10 s later; an unclaimed reservation expires after 30 s.
+  ws /migrate     server to server: {"event": "offer", ...} answered {"ok", "token"}, then the features in binary
+                  chunks and {"event": "end"}, answered {"ok"}. Loopback only, as the server itself.
 
   python -O bench/live_server.py [--port 8765] [--host 127.0.0.1] [--static viewer/dist] [--log events.jsonl]
 (bench/live.sh starts it in the StreamSplat image with the GPU.)
 """
-import argparse, asyncio, concurrent.futures, http, json, math, mimetypes, sys, threading, time, urllib.parse
+import argparse, asyncio, concurrent.futures, http, io, json, math, mimetypes, secrets, sys, threading, time, urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -49,6 +60,7 @@ import capacity  # noqa: E402
 
 WIDTH, HEIGHT = 512, 288
 MAX_JPEG = 1 << 20
+CHUNK = 512 << 10  # live migration: bytes per WebSocket message (the server's max_size is about 1 MiB)
 
 
 def now():
@@ -69,7 +81,7 @@ def weight_of(query, allowed):
 # SplatVisor's vGPU profiles: (period as a multiple of --period, stride weight, dB added to --quality). G24 measured
 # 2.56 dB per doubling of the keyframe rate on DAVIS val's frames between keyframes.
 PROFILES = {"S": (2.0, 1.0, -2.56), "M": (1.0, 1.0, 0.0), "L": (0.5, 2.0, 2.56)}
-STATES = ("running", "paused", "suspended", "queued")
+STATES = ("running", "paused", "suspended", "queued", "migrating", "migrated")
 
 
 def tensors_to(value, device):
@@ -96,6 +108,7 @@ class User:
         self.outbox, self.sending, self.active, self.task = None, False, True, None
         self.profile, self.state, self.idle = profile, "running", False  # SplatVisor
         self.last_message, self.state_bytes = None, 0  # the last SSU1 result (for snapshots); cached features' size
+        self.decoding, self.next_release = 0, None  # JPEGs on the decoder threads; the next capture's time
 
 
 class Engine:
@@ -169,6 +182,7 @@ class Server:
         self.users, self.controls, self.rejected = {}, {}, 0
         self.jobs, self.cond = {}, threading.Condition()  # rank -> (user, keyframe, release, frame): the newest only
         self.gpu_tasks = []  # SplatVisor: (function, asyncio future) run by the GPU thread between updates
+        self.pending = {}  # live migration: token -> incoming session (offer, features), until its browser connects
         self.decoder = concurrent.futures.ThreadPoolExecutor(max_workers=args.decoders)
         import update_format
         self.update_format = update_format
@@ -251,8 +265,11 @@ class Server:
 
     # ---- event loop side ----
     def load(self, extra=0.0):
-        """The GPU share the running sessions take (paused, suspended and queued ones take none), plus `extra`."""
-        return sum(self.service_estimate / user.period for user in self.users.values() if user.state == "running") + extra
+        """The GPU share the running sessions take (paused, suspended and queued ones take none) and the incoming
+        migrations reserve, plus `extra`."""
+        running = sum(self.service_estimate / user.period for user in self.users.values() if user.state == "running")
+        incoming = sum(self.service_estimate / p["offer"]["period"] for p in self.pending.values() if p["running"])
+        return running + incoming + extra
 
     def fits(self, period, minus=0.0):
         """Whether one more running session at `period` keeps the load within --admission-margin (G19)."""
@@ -298,12 +315,13 @@ class Server:
                 best, best_gap = phase, gap
         return best
 
-    async def capture_loop(self, user):
+    async def capture_loop(self, user, first=None):
         """Ask for a keyframe every period, at the user's phase; one not uploaded by the next ask is dropped."""
         start = now() + 0.05
         cycles = math.ceil((start - self.epoch - user.phase) / user.period)
-        release = self.epoch + user.phase + cycles * user.period
+        release = self.epoch + user.phase + cycles * user.period if first is None else first
         while user.active:
+            user.next_release = release
             await asyncio.sleep(max(0.0, release - now()))
             if not user.active:
                 break
@@ -319,11 +337,13 @@ class Server:
             return
         keyframe, release = user.waiting, now()
         user.waiting = None
+        user.decoding += 1
         future = self.decoder.submit(self.engine.decode, data)
         future.add_done_callback(lambda done: self.loop.call_soon_threadsafe(self.decoded, user, keyframe, release, done))
 
     def decoded(self, user, keyframe, release, done):
-        if not user.active or user.state != "running":  # SplatVisor: paused while the JPEG was decoded
+        user.decoding -= 1
+        if not user.active or user.state not in ("running", "migrating"):  # SplatVisor: paused while it was decoded
             return
         try:
             frame = done.result()
@@ -376,12 +396,22 @@ class Server:
     async def handle_user(self, socket):
         args = self.args
         query = urllib.parse.parse_qs(urllib.parse.urlparse(socket.path).query)
-        profile = query.get("profile", ["M"])[0]
+        incoming = None
+        if "resume" in query:  # live migration: the browser of a session another server sent here
+            incoming = self.pending.pop(query["resume"][0], None)
+            if incoming is None or incoming.get("previous") is None:
+                await socket.close(4005, "unknown or expired migration")
+                return
+        offer = incoming["offer"] if incoming else {}
+        profile = offer.get("profile") or query.get("profile", ["M"])[0]
         if profile not in PROFILES:
             await socket.close(4002, "bad profile")
             return
-        period = args.period * PROFILES[profile][0]
-        state = "running" if self.fits(period) else "queued" if args.overcommit else None
+        period = offer.get("period") or args.period * PROFILES[profile][0]
+        if incoming:  # its reservation already counted in the load
+            state = "running" if offer["state"] == "running" else offer["state"]
+        else:
+            state = "running" if self.fits(period) else "queued" if args.overcommit else None
         if state is None or len(self.users) >= args.max_users:
             self.rejected += 1
             self.broadcast({"event": "rejected", "load": self.load()})
@@ -390,12 +420,15 @@ class Server:
         rank = next(r for r in range(args.max_users) if r not in self.users)
         try:
             explicit = "weight" in query and self.stride is not None and args.allow_weight
-            weight = weight_of(query, True) if explicit else PROFILES[profile][1]
+            weight = offer.get("weight") or (weight_of(query, True) if explicit else PROFILES[profile][1])
         except ValueError:
             await socket.close(4002, "bad weight")
             return
-        user = User(rank, socket, now(), period, args.quality + PROFILES[profile][2], weight, profile)
+        user = User(rank, socket, now(), period, offer.get("quality", args.quality + PROFILES[profile][2]), weight, profile)
         user.state = state
+        if incoming:
+            user.previous, user.next_keyframe = incoming["previous"], offer["next_keyframe"]
+            user.state_bytes = tensors_bytes(user.previous)
         if self.stride:  # a reused rank starts at the current pass, as a user back from idle does
             with self.cond:
                 self.stride.weights[rank] = weight
@@ -403,11 +436,15 @@ class Server:
         self.users[rank] = user
         await self.safe_send(socket, json.dumps({"event": "admitted", "t": now(), "rank": rank, "period": user.period,
                                                  "quality": user.quality, "width": WIDTH, "height": HEIGHT,
-                                                 "profile": profile, "state": state}))
-        self.broadcast({"event": "admitted", **self.state(user), "load": self.load()})
-        print(f"{time.strftime('%H:%M:%S')} user {rank} admitted, {state} ({len(self.users)} in service)", flush=True)
-        if state == "running":
-            self.start_capture(user)
+                                                 "profile": profile, "state": state, "migrated": bool(incoming)}))
+        extra = {"migrated": {"loaded": incoming["loaded"], "offered": incoming["t"]}} if incoming else {}
+        self.broadcast({"event": "admitted", **self.state(user), "load": self.load(), **extra})
+        print(f"{time.strftime('%H:%M:%S')} user {rank} {'migrated in' if incoming else 'admitted'}, {state} "
+              f"({len(self.users)} in service)", flush=True)
+        if state == "running":  # a migrated session keeps its capture times, or captures at once if it missed one
+            release = offer.get("next_release")
+            first = None if release is None else max(release, now() + 0.01)
+            self.start_capture(user, None if first is None else (first - self.epoch) % period, first)
         try:
             async for message in socket:
                 if isinstance(message, bytes):
@@ -434,18 +471,19 @@ class Server:
             with self.cond:
                 self.jobs.pop(rank, None)
             del self.users[rank]
-            self.broadcast({"event": "left", "rank": rank})
+            self.broadcast({"event": "left", "rank": rank, "migrated": user.state == "migrated"})
             print(f"{time.strftime('%H:%M:%S')} user {rank} left ({len(self.users)} in service)", flush=True)
             await self.promote()
 
     # ---- SplatVisor: session lifecycle ----
-    def start_capture(self, user):
-        """(Re)start asking `user` for keyframes, at a phase away from the other running users' (G29)."""
+    def start_capture(self, user, phase=None, first=None):
+        """(Re)start asking `user` for keyframes, at `phase` or one away from the other running users' (G29); the
+        first at time `first` if given (a migrated session)."""
         if user.task:
             user.task.cancel()
         user.waiting = None
-        user.phase = self.choose_phase(user.period, user)
-        user.task = asyncio.ensure_future(self.capture_loop(user))
+        user.phase = self.choose_phase(user.period, user) if phase is None else phase
+        user.task = asyncio.ensure_future(self.capture_loop(user, first))
 
     def stop_capture(self, user):
         if user.task:
@@ -568,6 +606,114 @@ class Server:
         self.broadcast({"event": "restored", "rank": user.rank, "name": name}, binary=message)
         return len(message)
 
+    async def migrate(self, user, url, public=None):
+        """Live migration of `user` to the server at `url` (see the module's docstring); `public` is the URL the
+        browser should use, if not `url`. Returns the token, the bytes copied and the timeline."""
+        import websockets
+        if not isinstance(url, str) or not url.startswith(("ws://", "wss://")):
+            raise ValueError("migrate needs `to`, a ws:// URL of another server")
+        if user.state not in ("running", "paused", "suspended") or user.previous is None:
+            raise ValueError(f"cannot migrate a {user.state} session" if user.previous is not None else "no state yet")
+        was, times = user.state, {"start": now()}
+        if user.task:  # no more captures; the keyframe in flight (asked, uploaded, decoding or queued) finishes
+            user.task.cancel()
+            user.task = None
+        user.state = "migrating"
+        deadline = now() + user.period + 1.0
+        while (user.waiting is not None or user.decoding or user.rank in self.jobs) and now() < deadline:
+            await asyncio.sleep(0.002)
+        user.waiting = None
+        times["quiet"] = now()
+
+        def pack():  # on the GPU thread, after the update in flight
+            buffer = io.BytesIO()
+            self.engine.torch.save(tensors_to(user.previous, "cpu"), buffer)
+            return buffer.getvalue()
+        blob = await self.on_gpu(pack)
+        times["packed"] = now()
+        offer = {"event": "offer", "profile": user.profile, "period": user.period, "quality": user.quality,
+                 "weight": user.weight, "state": was, "next_keyframe": user.next_keyframe,
+                 "next_release": user.next_release if was == "running" else None, "bytes": len(blob)}
+        try:
+            async with websockets.connect(url.rstrip("/") + "/migrate", max_size=None, compression=None) as peer:
+                await peer.send(json.dumps(offer))
+                answer = json.loads(await peer.recv())
+                times["reserved"] = now()
+                if answer["ok"]:
+                    for start in range(0, len(blob), CHUNK):
+                        await peer.send(blob[start:start + CHUNK])
+                    await peer.send(json.dumps({"event": "end"}))
+                    answer = json.loads(await peer.recv())
+        except Exception as error:
+            answer = {"ok": False, "error": f"cannot reach {url}: {error!r}"}
+        if not answer["ok"]:  # the session stays here, as it was
+            user.state = was
+            if was == "running":
+                self.start_capture(user)
+            raise ValueError(f"destination: {answer['error']}")
+        times["copied"] = now()
+        user.state = "migrated"
+        await self.safe_send(user.socket, json.dumps({"event": "migrate", "t": now(), "url": public or url,
+                                                      "token": answer["token"]}))
+        self.broadcast({"event": "state", **self.state(user), "load": self.load()})
+        print(f"{time.strftime('%H:%M:%S')} user {user.rank}: migrated to {url} ({len(blob) / 2**20:.1f} MiB, "
+              f"{(times['copied'] - times['start']) * 1000:.0f} ms)", flush=True)
+        asyncio.ensure_future(self.close_later(user, 10.0, 4004, "migrated"))
+        if was == "running":
+            await self.promote()
+        return {"token": answer["token"], "bytes": len(blob), "times": times}
+
+    async def close_later(self, user, delay, code, reason):
+        await asyncio.sleep(delay)
+        if user.active:
+            await user.socket.close(code, reason)
+
+    async def handle_migrate(self, socket):
+        """The destination side of a live migration."""
+        token = None
+        try:
+            offer = json.loads(await socket.recv())
+            running = offer.get("state") == "running"
+            if offer.get("event") != "offer" or offer.get("profile") not in PROFILES:
+                raise ValueError("bad offer")
+            if offer.get("state") not in ("running", "paused", "suspended"):
+                raise ValueError(f"cannot take a {offer.get('state')} session")
+            if running and not self.fits(offer["period"]):
+                raise ValueError("the GPU is full")
+            if len(self.users) + len(self.pending) >= self.args.max_users:
+                raise ValueError("too many users")
+            token = secrets.token_urlsafe(12)
+            self.pending[token] = {"offer": offer, "running": running, "previous": None, "t": now()}
+            await socket.send(json.dumps({"ok": True, "token": token}))
+            chunks = []
+            while True:
+                message = await socket.recv()
+                if isinstance(message, bytes):
+                    chunks.append(message)
+                elif json.loads(message).get("event") == "end":
+                    break
+            blob = b"".join(chunks)
+            if len(blob) != offer["bytes"]:
+                raise ValueError(f"got {len(blob)} of {offer['bytes']} bytes")
+
+            def unpack():
+                features = self.engine.torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
+                return tensors_to(features, "cpu" if offer["state"] == "suspended" else "cuda")
+            previous = await self.on_gpu(unpack)
+            if token not in self.pending:
+                raise ValueError("reservation expired")
+            self.pending[token].update(previous=previous, loaded=now())
+            await socket.send(json.dumps({"ok": True, "token": token}))
+            asyncio.ensure_future(self.expire(token, 30.0))
+        except Exception as error:
+            self.pending.pop(token, None)
+            await self.safe_send(socket, json.dumps({"ok": False, "error": str(error)}))
+
+    async def expire(self, token, delay):
+        await asyncio.sleep(delay)
+        if self.pending.pop(token, None) is not None:
+            print(f"{time.strftime('%H:%M:%S')} migration {token[:6]}: nobody came, reservation dropped", flush=True)
+
     async def command(self, m):
         """One SplatVisor command (from /control or a user's own page). Returns the reply."""
         cmd, rank = m.get("cmd"), m.get("rank")
@@ -604,6 +750,8 @@ class Server:
                 reply["bytes"] = await self.restore(user, m.get("name"))
             elif cmd == "evict":
                 await user.socket.close(4003, "evicted by the operator")
+            elif cmd == "migrate":
+                reply.update(await self.migrate(user, m.get("to"), m.get("public")))
             else:
                 raise ValueError(f"unknown command {cmd!r}")
         except Exception as error:
@@ -638,13 +786,15 @@ class Server:
             await self.handle_user(socket)
         elif route == "/control":
             await self.handle_control(socket)
+        elif route == "/migrate":
+            await self.handle_migrate(socket)
         else:
             await socket.close(1008, "unknown route")
 
     def static(self, path, headers):
         """Plain HTTP for every path but the two WebSocket routes: the viewer's built files."""
         route = urllib.parse.urlparse(path).path
-        if route in ("/user", "/control"):
+        if route in ("/user", "/control", "/migrate"):
             return None
         root = Path(self.args.static).resolve() if self.args.static else None
         if root is None:

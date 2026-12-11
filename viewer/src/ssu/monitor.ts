@@ -4,6 +4,7 @@
 //
 // URL parameters: server=ws://localhost:8765, preview=1 (0 turns the pictures off),
 // previews=4 (how many users get a picture; every user still gets a row in the tables),
+// peers=ws://127.0.0.1:8766,... (SplatVisor: servers a session may be migrated to),
 // measure=<s> with expect=<n> for G28's measurement: starts once n pictures are drawn (measure.ts).
 import { sparkline, HISTORY, type Spark } from './sparkline';
 import type { SsuStats } from './ssu-apply';
@@ -58,7 +59,7 @@ const visor = new VisorPanel((m) => {
     if (control?.readyState !== WebSocket.OPEN) return false;
     control.send(JSON.stringify(m));
     return true;
-}, colour);
+}, colour, (params.get('peers') ?? '').split(',').map((p) => p.trim().replace(/\/$/, '')).filter(Boolean));
 document.querySelector('aside')!.prepend(visor.el);
 
 function addUser(s: { rank: number; join: number; period: number; quality: number }) {
