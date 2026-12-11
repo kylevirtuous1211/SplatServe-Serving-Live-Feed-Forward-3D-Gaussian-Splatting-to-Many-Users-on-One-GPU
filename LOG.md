@@ -2306,7 +2306,7 @@ Nothing. It extends G28: the CPU part G28 measured is now optional.
 
 ---
 
-## G36 - On 2026-12-11, under driver 595.112.07, G16's baseline does not hold: both arms run back to back 14% slower (10.02 and 13.56 against 11.64 and 15.71 updates/s, ratio 1.353 against 1.350), and neither 10 (`fast`) nor 14 (`depthbf16`) users pass at 1 Hz; G16's own code is as slow, so a code change is not the cause
+## G36 - On 2026-12-11, under driver 595.112.07, G16's baseline does not hold: back to back `fast` runs 14% slower (10.02 against 11.64 updates/s) and `depthbf16` 14% on the mean of a stalled and a clean repeat (13.56 against 15.71; -22% and -5%), and neither 10 (`fast`) nor 14 (`depthbf16`) users pass at 1 Hz; G16's own code is as slow, so a code change is not the cause
 
 **Question.**
 G16 and G18 ran under NVIDIA driver 595.91.07.
@@ -2333,6 +2333,7 @@ It is G36 because G34 and G35 were taken by open PRs #32 (live server capacity) 
 - Added after the result, not registered, no pass rule (b45a12c): a matched control for the code.
   G16's step 0 for both arms at the tag's code (`full-2026-11-25`, the published code, in a detached worktree) and at this commit's, interleaved per arm and repeat, 2 repeats.
   Run 09:54:48-10:02:50Z, largest 1-minute load 4.23; 8 runs, none redone, none contaminated; `meta.json` at 1c8fb29 (the tag) and b45a12c, not dirty.
+- Added to `metrics` after a review of this entry, no new run (7c5a519): each smoke repeat's `depthbf16`/`fast` ratio, its per-update service and `nvidia-smi` samples, and the grid's and the post-hoc control's ratios.
 
 **Command.**
 ```
@@ -2347,9 +2348,16 @@ bash experiments/capacity/run_G36_driver-recheck.sh metrics   # re-derives outpu
 |---|---|---|---|---|
 | `fast`, updates/s | 10.02, 10.02 | 10.02 | 11.64 | -13.9% |
 | `depthbf16`, updates/s | 12.22, 14.89 | 13.56 | 15.71 | -13.7% |
-| ratio | | 1.353 | 1.350 | +0.2% |
+| ratio | 1.220, 1.486 | 1.353 | 1.350 | +0.2% |
 
 - Service p50: `fast` 98.6 and 99.0 ms, of which the depth stage 54.3 and 54.7 ms; `depthbf16` 66.7 and 65.9 ms, depth stage 30.2 and 28.9 ms.
+- `depthbf16` r1 stalled in its last 6 updates: the first 14 took 62-79 ms of service (depth stage 27-42 ms), the last 6 took 91-141 ms (depth stage 56-105 ms).
+  The one `nvidia-smi` sample inside the stall read 26% GPU utilization, against 96-98% in the other `depthbf16` samples of both repeats, so the GPU sat mostly idle.
+  No foreign process was on the GPU and the 1-minute load was 2.0-2.1 (`smoke/loadavg.txt`), so the runner, which redoes only runs with a foreign GPU process, kept the run, and the registered mean includes it; it was not redone, and its cause was not recorded.
+- Alone, `depthbf16` r1 is 12.22 updates/s (-22.2%) and r2 14.89 (-5.3%); G16's two repeats differ by 1.6%.
+  The post-hoc control's four `depthbf16` runs gave 13.31-13.99 (-11% to -15%).
+- Per repeat the ratio is 1.220 (-9.7%) and 1.486 (+10.1%), both outside ±5%; only their mean lands at 1.353, so the smoke alone does not pin the ratio down.
+  Two unregistered measures put it within 5%: the post-hoc control below (1.399 at the tag's code, 1.384 at this commit's), and the grid's served rates at N = 15 (`depthbf16`) over N = 11 (`fast`), 1.442 against G16's 1.435 at the same points (+0.4%).
 - Quality: all 64 windows of car-shadow and judo equal G8's bitwise (largest change 0.0 dB). The computation is unchanged; only its speed moved.
 
 1 Hz grid (pass = p95 <= 1 s with 60/60 updates and no OOM):
@@ -2384,8 +2392,8 @@ G16's raw numbers, read by the runner from tag `full-2026-11-25` (`results/capac
 For the post-hoc control: the tag's code run in the same half hour, which differs from develop's run in the code alone; a matched control for the code, not for the driver.
 
 **Against the registered criterion.**
-- Each arm's rate within ±5% of G16: **FAIL** (-13.9%, -13.7%).
-- The ratio within ±5% of 1.350: **PASS** (1.353, +0.2%).
+- Each arm's rate within ±5% of G16: **FAIL** (-13.9%, -13.7%); `depthbf16` r2, the repeat without the stall, is -5.3% alone, still outside.
+- The ratio within ±5% of 1.350: **PASS** (1.353, +0.2%), on the mean of the repeats as registered; per repeat 1.220 and 1.486, both outside, because `depthbf16` r1 stalled.
 - Capacity still 10 (`fast`): **FAIL** (both repeats fail at 10, worst p95 2.34 and 3.15 s).
 - Capacity still 14 (`depthbf16`): **FAIL** (both repeats fail at 14, worst p95 2.03 and 1.84 s).
 - The criterion does not hold. By the registration, every main result must be re-run under the new driver before its numbers are quoted again.
@@ -2396,11 +2404,14 @@ For the post-hoc control: the tag's code run in the same half hour, which differ
 **What it does not show.**
 - That the driver is the cause. The code is ruled out; the driver, the VM host and the GPU's state all changed together since 2026-11-25. Rolling the driver back (needs root) or a second machine on 595.112.07 would separate them.
 - The new capacities: N below 10 and 14 was not run.
+- Why `depthbf16` r1 stalled with the GPU mostly idle: the runner records no host or clock trace.
 - A lead, not tested: spot `nvidia-smi` samples during the grid showed the software power cap active and the SM clock below its maximum. The runner records no clocks, and G16's clocks were not recorded, so this says nothing yet about the cause.
 
 **What it overturns.**
 - G16's numbers as a description of this machine today: back to back is 14% slower in both arms, and neither registered capacity holds. G16 itself is not retracted; it measured the machine as it then was, and G18 reproduced it within 3.0% on 2026-11-25 under 595.91.07.
-- What survives this check: the `depthbf16`/`fast` ratio (1.353 against 1.350) and the quality (bitwise equal). The MPS share ratio moved from 0.72 to 0.76 (report only).
+- What survives this check: the quality (bitwise equal) and, less firmly, the `depthbf16`/`fast` ratio.
+  The registered mean passes (1.353 against 1.350) only by averaging a stalled repeat with a clean one; the post-hoc control (1.384, 1.399) and the grid's served rates (1.442 against G16's 1.435) also put it within 5%.
+  The MPS share ratio moved from 0.72 to 0.76 (report only).
 - The main results' absolute numbers (updates/s, capacities) are not to be quoted for this machine until they are re-run under the current driver, as the registration says.
 
 ---
@@ -2438,4 +2449,4 @@ For the post-hoc control: the tag's code run in the same half hour, which differ
 | Running the JPEG decode on its own thread keeps back-to-back StreamSplat at 0.97-1.02x pre-decoded frames (G30 P1) | G30 | 0.969x; with `--period 0` every release is at go, so the thread decodes ahead, yet its CPU time still slows the loop. |
 | Decoding each keyframe in the GPU loop on the CPU keeps the worst p95 within 0.05 s of pre-decoded frames (G30 P4, reported) | G30 | 0.11-0.76 s against 0.07 at 11-13 users: the inline decode's p99 is 31 ms; on a thread the tail matches. |
 | Capping the heavy user's process at 35% of the SMs costs 5-25% of the updates served with round-robin, and leaves the heavy user 2-5 updates/s against 4.5-5.5 (G31 P4) | G31 | 4.3% (15.1 against 15.8 /s); the heavy user got 5.1 /s under the cap and 5.8 under round-robin, all just outside in the cap's favour. |
-| G16's baseline holds on this machine under driver 595.112.07: each arm within 5% of 11.64 and 15.71 updates/s back to back, capacity 10 (`fast`) and 14 (`depthbf16`) at 1 Hz (G36, registered as G34) | G36 | -13.9% and -13.7%, ratio 1.353 unchanged; 10 and 14 fail in both repeats (served 9.5-9.6 and 13.5-13.8 updates/s). G16's own code is as slow (post-hoc), so the cause is the driver or the machine, not separated. |
+| G16's baseline holds on this machine under driver 595.112.07: each arm within 5% of 11.64 and 15.71 updates/s back to back, capacity 10 (`fast`) and 14 (`depthbf16`) at 1 Hz (G36, registered as G34) | G36 | -13.9% and -13.7% (`depthbf16` -22.2% and -5.3% per repeat, r1 stalled in its last 6 updates); 10 and 14 fail in both repeats (served 9.5-9.6 and 13.5-13.8 updates/s). G16's own code is as slow (post-hoc), so the cause is the driver or the machine, not separated. |
