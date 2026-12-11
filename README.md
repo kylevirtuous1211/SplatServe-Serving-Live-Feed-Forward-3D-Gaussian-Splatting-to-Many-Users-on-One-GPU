@@ -81,6 +81,38 @@ python probes/live_client.py --users 4 --duration 30                      # head
 - Checked on 2026-12-09 with `probes/live_client.py` against the RTX 6000 Ada: 4 users at 1 Hz got 29 results each, e2e p50 about 53 ms; of 30 users connecting within 6 s, 22 were admitted (worst p95 0.48 s) and 8 refused with 4001.
 - Not a measurement: the numbers above come from one run each; a registered experiment is still to come.
 
+### SplatVisor: each user's session managed like a virtual machine
+
+The live server keeps one session per user: the feature cache StreamSplat carries from one keyframe to the next (24.3 MiB on the GPU) plus a share of the GPU.
+SplatVisor gives each session the lifecycle a hypervisor gives a VM:
+
+| Verb | What happens | VM analogue |
+|---|---|---|
+| profile `S` / `M` / `L` | one keyframe every 2 / 1 / 0.5 s, weight 1 / 1 / 2 in `wfq`; admission counts the new rate (`/user?profile=L`, or resize while running) | vGPU profile, live resize |
+| pause / resume | no more keyframes; the state stays on the GPU; resume continues from it | pause |
+| suspend | the state moves to host memory and the GPU memory is returned; resume moves it back | suspend to RAM, ballooning |
+| auto-suspend | a page that goes to the background (`visibilitychange`) is suspended; back in front, it resumes or queues | idle reclaim |
+| `--overcommit` | a user who does not fit waits in a queue instead of a 4001 refusal; the oldest waiting session starts when room frees | overcommit with admission |
+| snapshot / restore | the state and the last result are saved to `--snapshots`; restore loads them into any session and sends the picture at once | VM snapshot |
+| evict | closes the session (4003) | destroy |
+
+Sessions that are paused, suspended or queued do not count in the admission load.
+Commands come from the monitor's 工作階段 panel, from the user's own page (profile, idle), or from the CLI:
+
+```bash
+bash bench/live.sh --overcommit --static viewer/dist
+bash bench/splatctl.sh list                  # state, profile, period, weight, quality, feature bytes per session
+bash bench/splatctl.sh suspend 2             # also: pause, resume, evict, profile <rank> S|M|L
+bash bench/splatctl.sh snapshot 0 demo       # then: snapshots, restore <rank> demo
+```
+
+- Checked on 2026-12-11 (functional, not a measurement) with 3 headless users, the CLI, 26 idle connections and the two pages in real-GPU headless Chrome:
+  - pause and suspend dropped the planned load from 0.12 to 0.04, and suspend lowered allocated GPU memory from 1311 to 1286 MiB;
+  - profile L gave a 0.5 s period and 20.3 dB; a 28.2 MB snapshot restored as a 2.07 MB picture;
+  - with `--overcommit`, 19 sessions ran and 7 queued; an idle user was suspended and the first queued one started; a running user leaving started the next;
+  - the server logged no traceback.
+- Still to come: live migration of a session between two server processes, and a registered measurement of resume time, memory returned and migration downtime.
+
 ## Browser viewer
 
 `viewer/` draws StreamSplat's updates (SSU1, `docs/update-format.md` on the G20 branch) in the browser with WebGPU.
