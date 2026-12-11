@@ -2306,7 +2306,7 @@ Nothing. It extends G28: the CPU part G28 measured is now optional.
 
 ---
 
-## G37 - The released StreamVGGT reproduces v2's table 7 on the RTX 6000 Ada: memory grows 0.112 GB and time 3.9 ms per cached frame, and the fitted frame 40 takes 216-225 ms against 216; at our 518x294, a cache trimmed to frame 0 plus the latest W frames costs 68-80 ms per frame at W = 4 and 209-212 ms at W = 64, about 50 + 2.4 (W + 2) ms, while the authors' untrimmed 518x392 setting (every frame's outputs kept on the GPU, the default allocator) runs out of memory at frame 192 with 31 GB allocated and 50 GB reserved
+## G37 - The released StreamVGGT reproduces v2's table 7 on the RTX 6000 Ada: memory grows 0.112 GB and time 3.9 ms per cached frame, and the fitted frame 40 takes 216-225 ms against 216; at our 518x294, a cache trimmed to frame 0 plus the latest W frames costs 68 ms per frame at W = 4 (80 ms in a repeat under another project's CPU load) and 209-212 ms at W = 64, a + b (W + 2) ms with a = 47-53 and b = 2.3-2.5 over the two repeats, while the authors' untrimmed 518x392 setting (every frame's outputs kept on the GPU, the default allocator) runs out of memory at frame 192 with 31 GB allocated and 50 GB reserved
 
 **Question.**
 How do the per-frame time and memory of the released StreamVGGT grow with the number of frames in its KV cache on the RTX 6000 Ada?
@@ -2365,6 +2365,7 @@ bash experiments/stateful-recon/run_G37_streamvggt-step0.sh metrics   # re-deriv
 python3 -m json.tool outputs/stateful-recon/G37/checks/calibration.json   # the calibration against G36
 python3 -m json.tool outputs/stateful-recon/G37/checks/equivalence.json   # the bug checks
 python3 -c 'import json,sys; w=json.load(open(sys.argv[1]))["step1"]["windows"]; [print(k, r, round(e["trim_ms"]/e["t_ms"], 3), round(e["wall_ms"]-e["t_ms"], 1)) for k in w for r, e in w[k].items()]' outputs/stateful-recon/G37/metrics.json   # trim time as a share of t(W), and wall minus t(W)
+python3 -c 'import json, sys, statistics as s; w = json.load(open(sys.argv[1]))["step1"]["windows"]; x = [int(k) + 2 for k in w]; [print("r" + r, "a", round(f.intercept, 1), "b", round(f.slope, 2), "R^2", round(s.correlation(x, y) ** 2, 3)) for r in "12" for y in [[w[k][r]["t_ms"] for k in w]] for f in [s.linear_regression(x, y)]]' outputs/stateful-recon/G37/metrics.json   # P5's fit for each repeat alone
 python3 -c 'import json, sys, statistics as s; f = s.linear_regression([5, 10, 20, 30, 40], [88, 120, 152, 184, 216]); line = lambda x: f.intercept + f.slope * x; print("table 7 line", round(line(10), 1), round(line(10) / 120, 3), round(f.slope, 2)); r = json.load(open(sys.argv[1]))["step0"]["R"]["R2"]["per_repeat"]; [print(k, round((v["40"]["fit_ms"] - v["10"]["fit_ms"]) / 30, 2), round(v["10"]["fit_ms"] / line(10), 3), round(120 - v["10"]["fit_ms"], 1)) for k, v in r.items()]' outputs/stateful-recon/G37/metrics.json   # R2's flag: table 7's own line at frame 10; per repeat, our slope, frame 10 against that line, and the shortfall from 120 ms
 ```
 
@@ -2428,6 +2429,7 @@ Step 1, 518x294 (n = 2 per arm, values for r1, r2):
 - The trim grows with W: 1.3-1.6% of t(W) at W = 4, 2.7-2.8% at 9, 3.8-3.9% at 16, 5.0% at 32 and 5.9-6.0% at 64.
   Wall minus t(W), which holds the upload, normalisation, trim and download, is 2.4-2.5 ms at W = 4 and 14.0-14.1 ms at W = 64.
 - P5's fit of the mean t(W) over the two repeats against W + 2: a = 49.8 ms, b = 2.40 ms per frame, R^2 0.989.
+  Fitted to each repeat alone: r1 a = 52.8 ms, b = 2.32, R^2 0.979, with the CPU-loaded `w4-294_r1`; r2 a = 46.9 ms, b = 2.47, R^2 0.995.
 - How much a window moves the outputs, against `full-294` on frames 41-200 (identical in both repeats; every 8th pixel; translation in the pose encoding's units; not quality):
 
 | W | Point map relative difference, median | Translation gap, median | Translation gap, max |
@@ -2471,8 +2473,9 @@ Step 1, 518x294 (n = 2 per arm, values for r1, r2):
   The registration does not fit together here: P4's risk note expects a miss beyond 25% to reveal the trim's copy cost, but t(W) is model time, which excludes the trimming by the header's own reading, so P4 cannot see that cost.
   The trim is therefore reported on its own: 1.06 ms at W = 4 to 12.56 ms at W = 64, 1.3-6.0% of t(W).
   Whether that calls for the audit's ring buffer (approach B) is for the user to decide; neither P4's ratio nor the trim's share comes near 25%.
-- P5, t(W) = a + b (W + 2) with a in 50-130 ms and b in 2-6 ms per frame, and c(W) = (1 + W)(73.3 MiB + 256 KiB): **refuted on a, by 0.2 ms** (a = 49.8 ms; b = 2.40 holds; R^2 0.989).
-  The fit uses the two repeats' mean t(W), which includes the CPU-loaded `w4-294_r1`.
+- P5, t(W) = a + b (W + 2) with a in 50-130 ms and b in 2-6 ms per frame, and c(W) = (1 + W)(73.3 MiB + 256 KiB): **refuted on a** (the fit of the two repeats' mean t(W): a = 49.8 ms, 0.2 ms below 50; b = 2.40 holds; R^2 0.989).
+  By repeat the miss is larger: the quiet r2 gives a = 46.9 ms, 3.1 ms below, with b = 2.47; r1 gives a = 52.8 ms, inside, with b = 2.32, but it includes the CPU-loaded `w4-294_r1`.
+  So a holds only in the repeat with the CPU-loaded run, and the mean's 0.2 ms understates the miss.
   c(W) **holds** to the byte at every W.
 - P6, no W with N_m < N_c: **holds** (N_c 3-12, N_m 8-108; N_m exceeds N_c at every W).
   N_c uses G16's 0.89, calibrated on the server's back-to-back rate before G36's slowdown, and nothing here converts point clouds or streams, so it ranks the windows and is not a capacity.
@@ -2487,11 +2490,11 @@ About 20 minutes of GPU (the 21 timed runs about 18 minutes, the calibration 27 
 - Why our fits at frame 10 run 0.81-0.94x even of table 7's own line, with steeper slopes, and why table 7 steps at frame 10.
 - Why the untrimmed runs' reserve reached about 50 GB with 31 GB allocated, and whether an allocator setting would let `full-392` reach frame 200.
 - Why `w4-294` sits 11-13% above `full-294`'s line in both repeats, and why `full-294_r1` started slow.
-- How much CPU load slowed `w4-294_r1` beyond the 79.6 against 67.7 ms seen; it was kept as registered, and every number that uses it (P4 at W = 4, P5's a, N_c at W = 4) carries it.
+- How much CPU load slowed `w4-294_r1` beyond the 79.6 against 67.7 ms seen; it was kept as registered, and every number that uses it (P4 at W = 4, P5's fit for r1 and for the mean, N_c at W = 4) carries it.
 
 **What survives.**
 - The released StreamVGGT at 05682bc reproduces v2 table 7's memory slope, its time slope and its level at frame 40 on this GPU under the registered protocol (n = 5 at 40 frames, n = 2 at 200).
-- At 518x294 the serving costs may be quoted by later registrations, with the machine caveat: one frame takes about 50 + 2.4 (W + 2) ms of model time plus a trim of 1-13 ms, and each user holds (1 + W) x 77.1 MB of cache.
+- At 518x294 the serving costs may be quoted by later registrations, with the machine caveat: one frame takes a + b (W + 2) ms of model time, with a = 46.9 ms and b = 2.47 in the quiet repeat (52.8 and 2.32 in the repeat with the CPU-loaded run), plus a trim of 1-13 ms, and each user holds (1 + W) x 77.1 MB of cache.
 - Trimming to frame 0 plus the latest W frames is correct (7 of 7 trims in the bug check at both resolutions, with the dropped-slot control failing each time) and keeps the cache constant once the window is full.
 - In the authors' setting at 518x392 (every frame's outputs kept on the GPU, the default allocator), the untrimmed run does not reach frame 200 on this card: both repeats ran out of memory at frame 192 with 31 GB allocated and 50 GB reserved.
   Whether the cache alone would last 200 frames was not tested.
@@ -2665,5 +2668,5 @@ Nothing: no claim in this log concerns CUT3R or TTT3R, and G38 produced no timed
 | StreamVGGT's released code runs at 0.85-2.1x v2's table 7 on the RTX 6000 Ada, with R2 and R3 holding (G37 P2) | G37 | R2 and R3 hold, but R2's fit at frame 10 is 0.76-0.89x table 7 in the 5 repeats (below 0.85 in 3) and at frame 1 0.83x in r5: faster than predicted; frame 40 is 1.00-1.04x. Table 7's own step from frame 5 to 10 explains a small part (its 5-40 line is 0.945x at frame 10); against that line our frame 10 is still 0.81-0.94x, and the rest was not explained. |
 | `w50-392`'s peak at frame 200 is the resident set plus 5.5-6.5 GB (G37 P3) | G37 | Plus 7.44 GB in both repeats; its time held (1.17x table 8's 220 ms). The 392 arms keep every frame's outputs on the GPU, a likely source, not separated. |
 | A trimmed StreamVGGT cache, once full, runs within 10% of the untrimmed fit at frame W + 2 (G37 P4) | G37 | 6 of 10 runs within; W = 4 at +13.4% and +11.0%, W = 9 r1 at -13.4%, W = 16 r1 at -12.0%; none beyond 25%. t(W) excludes the trim by definition; the trim costs 1.06-12.56 ms, 1.3-6.0% of t(W). |
-| At 518x294, t(W) = a + b (W + 2) with a in 50-130 ms (G37 P5) | G37 | a = 49.8 ms, 0.2 ms below; b = 2.40 ms per frame and c(W), to the byte, held. |
+| At 518x294, t(W) = a + b (W + 2) with a in 50-130 ms (G37 P5) | G37 | a = 49.8 ms from the two repeats' mean, 0.2 ms below; by repeat 46.9 ms in the quiet r2 (3.1 ms below) and 52.8 ms in r1, which includes the CPU-loaded `w4-294_r1`. b = 2.32-2.47 ms per frame and c(W), to the byte, held. |
 | The untrimmed StreamVGGT run at 518x392, the authors' setting, reaches frame 200 at about 31 GB allocated, within the 48 GB card (plan `misty-painting-summit`, memory bound) | G37 | Both repeats ran out of memory at frame 192: 30.96 GB allocated at frame 191 (about 32 GB at frame 200 by extrapolation) and 50.17 GB reserved; why the reserve grew that far was not tested. |
