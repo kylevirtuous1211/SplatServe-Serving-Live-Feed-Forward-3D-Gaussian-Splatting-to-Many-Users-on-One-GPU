@@ -2365,6 +2365,7 @@ bash experiments/stateful-recon/run_G37_streamvggt-step0.sh metrics   # re-deriv
 python3 -m json.tool outputs/stateful-recon/G37/checks/calibration.json   # the calibration against G36
 python3 -m json.tool outputs/stateful-recon/G37/checks/equivalence.json   # the bug checks
 python3 -c 'import json,sys; w=json.load(open(sys.argv[1]))["step1"]["windows"]; [print(k, r, round(e["trim_ms"]/e["t_ms"], 3), round(e["wall_ms"]-e["t_ms"], 1)) for k in w for r, e in w[k].items()]' outputs/stateful-recon/G37/metrics.json   # trim time as a share of t(W), and wall minus t(W)
+python3 -c 'import json, sys, statistics as s; f = s.linear_regression([5, 10, 20, 30, 40], [88, 120, 152, 184, 216]); line = lambda x: f.intercept + f.slope * x; print("table 7 line", round(line(10), 1), round(line(10) / 120, 3), round(f.slope, 2)); r = json.load(open(sys.argv[1]))["step0"]["R"]["R2"]["per_repeat"]; [print(k, round((v["40"]["fit_ms"] - v["10"]["fit_ms"]) / 30, 2), round(v["10"]["fit_ms"] / line(10), 3), round(120 - v["10"]["fit_ms"], 1)) for k, v in r.items()]' outputs/stateful-recon/G37/metrics.json   # R2's flag: table 7's own line at frame 10; per repeat, our slope, frame 10 against that line, and the shortfall from 120 ms
 ```
 
 **Result.**
@@ -2447,9 +2448,12 @@ Step 1, 518x294 (n = 2 per arm, values for r1, r2):
 - R2, fitted model time at frames 1, 10 and 40 within 157.5, 300 and 540 ms: **holds** (52.0-73.4, 91.3-106.3 and 215.7-224.5 ms over the 5 repeats).
   Flag: r5's fit at frame 10 is 0.761x table 7, below 0.8x, which the registration marks "protocol may differ" and asks this entry to explain.
   A missing component is ruled out: `step()` in the authors' mode is bitwise equal to `inference()` with all three heads, and global attention ran on the bf16 flash kernel.
-  The low ratio is local to frame 10: the same fit is 0.83x at frame 1 and 1.03x at frame 40, and in every repeat frame 10 has the lowest ratio of the three (0.76-0.89x) while frame 40 has 1.00-1.04x.
-  Table 7 rises 32 ms from frame 5 to frame 10 and then 32 ms every 10 frames, so a least-squares line through its own frames 5-40, fitted as R2 fits ours, also passes below its frame-10 entry.
-  Our reading: the protocol does not differ in what is timed, and table 7's frame-10 entry sits above its own trend, a pattern the plan had already marked as suspect; why table 7 steps there was not tested.
+  That supports timing the same components as the authors' code; it does not explain the time gap.
+  A small part of the gap is table 7's own shape, which the plan had already marked as suspect: it rises 32 ms from frame 5 to frame 10 and then 32 ms every 10 frames, so a least-squares line through its own frames 5-40, fitted as R2 fits ours, gives 113.4 ms at frame 10, 0.945x its 120.
+  That step accounts for 6.6 ms of r5's 28.7 ms shortfall, about 5.5 of its 23.9 percentage points.
+  Against table 7's own line, our frame-10 fits are still 0.81-0.94x (r5 0.805x), and our fits are steeper, 3.65-4.37 ms per frame against the line's 3.51.
+  The gap is not confined to frame 10: r5's fit is also 0.83x table 7 at frame 1, and the raw per-frame times are 1.19-1.39x table 7 at frame 1 but 0.76-0.91x at frame 10 and 0.86-0.93x at frame 20, so our curve over frames 1-40 has another shape than table 7's.
+  The rest of the gap was not explained; why table 7 steps at frame 10 and why our curve differs were not tested.
 - R3 on frames 5-191 (both repeats ran out of memory at frame 192, which the registration counts as no bug), R^2 >= 0.95, slope <= 9.8 ms per frame, t(40)/t(1) in 2.3-5.1: **holds** (R^2 0.975-0.977, slope 3.90-3.92, ratio 3.34-3.53; table 7's 3.9 ms and 3.43).
 - All three hold, so the released code reproduces table 7 under this protocol, and step 1 ran.
   By the registration, later registrations may quote t(W) and c(W), and the plan's step 6 (StreamVGGT in the server) may be registered.
@@ -2480,6 +2484,7 @@ About 20 minutes of GPU (the 21 timed runs about 18 minutes, the calibration 27 
 - Quality: the output differences above say how far a window moves the outputs, not whether they get worse; quality is the plan's step 7, whose long-sequence data still needs approval.
 - Serving capacity: everything is B = 1, one process and at most 200 frames, with no point-cloud conversion or streaming.
 - Which components table 7 times: at frame 40 our whole step is 0.98-1.08x table 7 and the aggregator alone 0.88-0.97x; both meet the one-sided bound, and this run cannot tell which the authors timed.
+- Why our fits at frame 10 run 0.81-0.94x even of table 7's own line, with steeper slopes, and why table 7 steps at frame 10.
 - Why the untrimmed runs' reserve reached about 50 GB with 31 GB allocated, and whether an allocator setting would let `full-392` reach frame 200.
 - Why `w4-294` sits 11-13% above `full-294`'s line in both repeats, and why `full-294_r1` started slow.
 - How much CPU load slowed `w4-294_r1` beyond the 79.6 against 67.7 ms seen; it was kept as registered, and every number that uses it (P4 at W = 4, P5's a, N_c at W = 4) carries it.
@@ -2657,7 +2662,7 @@ Nothing: no claim in this log concerns CUT3R or TTT3R, and G38 produced no timed
 | Running the JPEG decode on its own thread keeps back-to-back StreamSplat at 0.97-1.02x pre-decoded frames (G30 P1) | G30 | 0.969x; with `--period 0` every release is at go, so the thread decodes ahead, yet its CPU time still slows the loop. |
 | Decoding each keyframe in the GPU loop on the CPU keeps the worst p95 within 0.05 s of pre-decoded frames (G30 P4, reported) | G30 | 0.11-0.76 s against 0.07 at 11-13 users: the inline decode's p99 is 31 ms; on a thread the tail matches. |
 | Capping the heavy user's process at 35% of the SMs costs 5-25% of the updates served with round-robin, and leaves the heavy user 2-5 updates/s against 4.5-5.5 (G31 P4) | G31 | 4.3% (15.1 against 15.8 /s); the heavy user got 5.1 /s under the cap and 5.8 under round-robin, all just outside in the cap's favour. |
-| StreamVGGT's released code runs at 0.85-2.1x v2's table 7 on the RTX 6000 Ada, with R2 and R3 holding (G37 P2) | G37 | R2 and R3 hold, but R2's fit at frame 10 is 0.76-0.89x table 7 in the 5 repeats (below 0.85 in 3) and at frame 1 0.83x in r5: faster than predicted where table 7 rises 32 ms from frame 5 to 10; frame 40 is 1.00-1.04x. |
+| StreamVGGT's released code runs at 0.85-2.1x v2's table 7 on the RTX 6000 Ada, with R2 and R3 holding (G37 P2) | G37 | R2 and R3 hold, but R2's fit at frame 10 is 0.76-0.89x table 7 in the 5 repeats (below 0.85 in 3) and at frame 1 0.83x in r5: faster than predicted; frame 40 is 1.00-1.04x. Table 7's own step from frame 5 to 10 explains a small part (its 5-40 line is 0.945x at frame 10); against that line our frame 10 is still 0.81-0.94x, and the rest was not explained. |
 | `w50-392`'s peak at frame 200 is the resident set plus 5.5-6.5 GB (G37 P3) | G37 | Plus 7.44 GB in both repeats; its time held (1.17x table 8's 220 ms). The 392 arms keep every frame's outputs on the GPU, a likely source, not separated. |
 | A trimmed StreamVGGT cache, once full, runs within 10% of the untrimmed fit at frame W + 2 (G37 P4) | G37 | 6 of 10 runs within; W = 4 at +13.4% and +11.0%, W = 9 r1 at -13.4%, W = 16 r1 at -12.0%; none beyond 25%. t(W) excludes the trim by definition; the trim costs 1.06-12.56 ms, 1.3-6.0% of t(W). |
 | At 518x294, t(W) = a + b (W + 2) with a in 50-130 ms (G37 P5) | G37 | a = 49.8 ms, 0.2 ms below; b = 2.40 ms per frame and c(W), to the byte, held. |
