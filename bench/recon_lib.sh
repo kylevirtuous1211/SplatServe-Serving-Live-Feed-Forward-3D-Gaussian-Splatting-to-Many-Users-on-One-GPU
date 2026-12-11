@@ -3,12 +3,15 @@
 # bench/sweep_lib.sh, then this file. It calls recon_ready once before its first GPU run and recon_measure for every
 # timed run.
 #   recon_pinned <clone> <commit>      stop unless the upstream clone is a clean checkout of the audited commit
-#   recon_ready                        quiet CPU, no MPS daemon, default clocks, then G16's step 0 against G36's
+#   recon_ready                        G36 finished and not running, the GPU lock G37 and G38 share, quiet CPU, no
+#                                      MPS daemon, default clocks, then G16's step 0 against G36's
 #   recon_measure <run> <docker args>  one fresh container per run; a contaminated run is rerun once
 # RECON_PROVENANCE (a JSON object, e.g. the weights' sha256) is merged into every run's meta.json.
+# G36_STEP0 is the calibration reference, G36_DONE the file whose presence says G36 has finished (README.md, Reproduce).
 
 RECON_IMAGE=${RECON_IMAGE:-recon:05682bc-edd6d8c}
 G36_STEP0=${G36_STEP0:-outputs/capacity/G36/smoke/step0}
+G36_DONE=${G36_DONE:-outputs/capacity/G36/metrics.json}
 
 recon_pinned() {
   [ "$(git -C "$1" rev-parse HEAD)" = "$2" ] && [ -z "$(git -C "$1" status --porcelain)" ] && return
@@ -44,6 +47,17 @@ recon_quiet_cpu() {  # 60 samples 10 s apart (10 minutes) in a row with the 1-mi
 }
 
 recon_ready() {
+  local reference idle run
+  for reference in "$G36_DONE" "$G36_STEP0"/depthbf16_r{1,2}/summary.json; do
+    [ -f "$reference" ] || { echo "$reference is missing: G36 runs first"; exit 1; }
+  done
+  if pgrep -f run_G36_driver-recheck > /dev/null; then
+    echo "G36's runner is running: G36 runs first"
+    exit 1
+  fi
+  mkdir -p outputs/stateful-recon
+  exec 9> outputs/stateful-recon/.gpu.lock  # held until the runner exits
+  flock -n 9 || { echo "the other stateful-recon runner holds outputs/stateful-recon/.gpu.lock: not starting"; exit 1; }
   mkdir -p "$OUT/checks"
   check_no_mps
   if pgrep -f 'nvidia-cuda-mps-(control|server)' > /dev/null; then
@@ -52,7 +66,6 @@ recon_ready() {
   fi
   recon_quiet_cpu
   wait_free
-  local idle run
   idle=$(for _ in 1 2 3 4 5 6 7 8 9 10; do
            nvidia-smi --query-gpu=clocks.sm --format=csv,noheader,nounits | head -1; sleep 1
          done | sort -n | head -1)
@@ -75,8 +88,6 @@ def updates_per_s(run):  # bench/sweep_lib.sh's definition
     return len(rows) / (max(row["end"] for row in rows) - min(row["start"] for row in rows))
 
 references = [g36 / f"depthbf16_r{rep}" for rep in (1, 2)]
-if not all((reference / "summary.json").exists() for reference in references):
-    sys.exit(f"G36's depthbf16 step 0 is not in {g36}: G36 runs first")
 result = {"run": str(run), "updates_per_s": updates_per_s(run),
           "G36_depthbf16_mean": sum(map(updates_per_s, references)) / 2,
           "contaminated": bool(json.loads((run / "summary.json").read_text())["foreign_procs"])}
