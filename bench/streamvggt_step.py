@@ -257,7 +257,7 @@ def run(weights, video, arm, run_dir):
             step(model, to_image(pixels[index], "cuda"), state, heads)
             if kept_window:
                 trim(state, kept_window)
-        _, attention = attention_ops(model, to_image(pixels[order[WARMUP - 1]], "cuda"), state, heads)
+        attention = attention_ops(model, to_image(pixels[order[WARMUP - 1]], "cuda"), state, heads)[1]
         state = new_state(model)
         torch.cuda.synchronize()
         resident = torch.cuda.memory_allocated()
