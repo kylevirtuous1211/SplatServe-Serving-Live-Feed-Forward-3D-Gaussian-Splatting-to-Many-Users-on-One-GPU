@@ -163,6 +163,16 @@ def step0(runs, rate):
 metrics = {"smoke": json.loads((g / "smoke/metrics.json").read_text())}
 smoke = metrics["smoke"]
 smoke["step0"] = {arm: step0([g / f"smoke/step0/{arm}_r{rep}" for rep in (1, 2)], updates_per_s) for arm in ("fast", "depthbf16")}
+smoke["step0"]["ratio_per_repeat"] = [d / f for f, d in zip(smoke["step0"]["fast"]["updates_per_s"], smoke["step0"]["depthbf16"]["updates_per_s"])]
+
+def per_update(run):  # each update's service and depth stage, and nvidia-smi's GPU utilization (s after the first start, %)
+    rows = [row for row in map(json.loads, (run / "user0.jsonl").read_text().splitlines()) if row["event"] == "update"]
+    start, end = rows[0]["start"], rows[-1]["end"]
+    return {"service_ms": [round(row["service"] * 1000, 1) for row in rows],
+            "depth_ms": [round(row["service_depth"] * 1000, 1) for row in rows],
+            "gpu_util": [[round(s["t"] - start, 2), int(s["gpu"].split(",")[0])]
+                         for s in map(json.loads, (run / "smi.jsonl").read_text().splitlines()) if start <= s["t"] <= end]}
+smoke["step0"]["per_update"] = {run.name: per_update(run) for run in sorted((g / "smoke/step0").glob("*_r?"))}
 
 grid = json.loads((g / "grid/metrics.json").read_text())
 g16 = json.loads((g / "smoke/reference/capacity/G16/metrics.json").read_text())
@@ -176,6 +186,9 @@ for arm, (low, high) in {"fast": (10, 11), "depthbf16": (14, 15)}.items():
     metrics["grid"]["G16_points"][arm] = {str(n): {rep: {key: point[key] for key in ("pass", "lat_p95_max", "updates_min")}
                                                    for rep, point in sorted(g16["points"][arm][str(n)].items())}
                                           for n in (low, high)}
+served = lambda points, arm, n: mean([rep["updates_per_s"] for rep in points[arm][str(n)].values()])
+metrics["grid"]["ratio_depthbf16_15_over_fast_11"] = {"G36": served(grid["points"], "depthbf16", 15) / served(grid["points"], "fast", 11),
+                                                      "G16": served(g16["points"], "depthbf16", 15) / served(g16["points"], "fast", 11)}
 
 default = step0([g / f"default/step0/vits_r{rep}" for rep in (1, 2)], updates_per_s)
 default["report_only_against"] = {"G23_vits": [24.52, 24.67], "G23_vitl_pinned": [16.73, 16.58],
@@ -209,6 +222,8 @@ if control.is_dir():
             for code in ("tag", "develop")}
     post["develop_over_tag"] = {arm: mean(post["develop"][arm]["updates_per_s"]) / mean(post["tag"][arm]["updates_per_s"])
                                 for arm in ("fast", "depthbf16")}
+    post["ratio"] = {code: mean(post[code]["depthbf16"]["updates_per_s"]) / mean(post[code]["fast"]["updates_per_s"])
+                     for code in ("tag", "develop")}
     post["tag_change_against_G16"] = {arm: mean(post["tag"][arm]["updates_per_s"]) / smoke["throughput"][arm]["published"] - 1
                                       for arm in ("fast", "depthbf16")}
     metrics["post_hoc_control"] = post
@@ -232,6 +247,8 @@ metrics["criterion"]["holds"] = all(metrics["criterion"].values())
 
 for arm in ("fast", "depthbf16"):
     print(f"{arm}: step 0 {smoke['step0'][arm]['updates_per_s']} updates/s, service p50 {smoke['step0'][arm]['svc_p50_ms']} ms")
+print("depthbf16/fast per repeat:", smoke["step0"]["ratio_per_repeat"], "grid N=15/N=11:", metrics["grid"]["ratio_depthbf16_15_over_fast_11"],
+      "post-hoc control:", metrics.get("post_hoc_control", {}).get("ratio"))
 print("grid (pass, worst p95 s, updates min):")
 for arm, points in grid["points"].items():
     for n, reps in points.items():
