@@ -2619,7 +2619,7 @@ Bug checks (12 frames; `checks/equivalence.json`, `checks/curope.json`, `checks/
 - P5's equivalence is read over the 200 frames of each `cut3r-288-sdpa` and `cut3r-288` repeat pair; the 12-frame bug check at 512x288 is inside the tolerance, which is not that reading.
 
 **Cost.**
-About 2.3 minutes of GPU (three calibration runs of 46, 32 and 32 s, and the bug checks about 30 s) in 32 minutes of wall clock, most of it two 10-minute quiet waits and about 3 minutes waiting for another project's GPU process; the lab's own GPU, no charge.
+About 2.8 minutes of GPU (three calibration runs of 46, 32 and 32 s, and the bug checks about 1 minute, 11:53:32-11:54:29Z, counted as G37 counts its own) in 32 minutes of wall clock, most of it two 10-minute quiet waits and about 3 minutes waiting for another project's GPU process; the lab's own GPU, no charge.
 
 **What it does not show.**
 - Any speed or memory of CUT3R or TTT3R on this GPU: nothing was timed, so the three published speeds are neither reproduced nor contradicted.
