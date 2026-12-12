@@ -21,8 +21,10 @@ Routes, on one port (default 127.0.0.1:8765), as issue #20 and its comments fix 
                          bench/splatctl.py) may send SplatVisor commands, {"cmd": ..., "id": ...}, answered by
                          {"event": "reply", "id": ..., "ok": ..., ...}; see SplatVisor below.
   GET anything else      the files under --static (the viewer's `npm run build` output), index.html for "/".
-The WebSocket routes accept any Origin (the pages may come from another port), and close codes 1000 and 1001 are
-both a normal leave.
+/user accepts any Origin (the pages may come from another port). /control accepts a web page only from this server's
+own origin or --allow-origin (vite's dev server by default), and tools that send no Origin; with --control-token
+its commands other than list and snapshots need ?token=. /migrate refuses web pages. Close codes 1000 and 1001 are
+both a normal leave; 4006 is an origin refused.
 
 SplatVisor: each user's session is managed like a small virtual machine of the GPU (libvirt's verbs):
   vGPU profiles   S, M, L: keyframe period 2, 1, 0.5 x --period, stride weight 1, 1, 2, and the expected PSNR of
@@ -31,13 +33,15 @@ SplatVisor: each user's session is managed like a small virtual machine of the G
   states          running (gets keyframes), paused (no keyframes, its cached features stay on the GPU), suspended
                   (no keyframes, its features moved to host memory: the GPU memory comes back), queued (admitted
                   under --overcommit while the GPU is full; started when room frees up). Only running sessions count
-                  in the load that admission, resume and resize check.
+                  in the load that admission, resume and resize check (and migrating ones, until they leave).
   commands        list, pause, resume, suspend, profile, snapshot, restore, snapshots, evict; a user's own page may
-                  send {"event": "idle"} / {"event": "active"} (page hidden / shown): with --auto-suspend an idle
-                  session is suspended and resumed when it comes back.
+                  send {"event": "idle"} / {"event": "active"} (page hidden / shown): with --auto-suspend (off by
+                  default) an idle session is suspended and resumed when it comes back, unless the operator changed
+                  its state meanwhile.
   snapshots       a session's cached features and its last SSU1 result, saved under --snapshots; restoring one into
                   a session shows that result and continues streaming from that state.
-  live migration  `migrate` moves a session to another server process (`to`, a ws:// URL): the destination admits
+  live migration  `migrate` moves a session to another server process (`to`, a ws:// URL on loopback or given with
+                  --peers, since the browser and its camera follow): the destination admits
                   it first (a reservation that counts in its load), the session stops asking for keyframes and
                   finishes the one in flight, its cached features are copied (stop-and-copy: StreamSplat rewrites
                   all of them at every keyframe, so pre-copy would resend everything, but nothing changes between
@@ -58,7 +62,8 @@ SplatVisor: each user's session is managed like a small virtual machine of the G
                   --batch-poll s: how often an awake server asks cuda-checkpoint for the tenant's state (0: only
                   when its PID changes, at hibernate and at wake).
   ws /migrate     server to server: {"event": "offer", ...} answered {"ok", "token"}, then the features in binary
-                  chunks and {"event": "end"}, answered {"ok"}. Loopback only, as the server itself.
+                  chunks and {"event": "end"}, answered {"ok"}; an offer must finish within 30 s, or its
+                  reservation is dropped. Loopback only, as the server itself.
 
   python -O bench/live_server.py [--port 8765] [--host 127.0.0.1] [--static viewer/dist] [--log events.jsonl]
 (bench/live.sh starts it in the StreamSplat image with the GPU.)
@@ -96,6 +101,16 @@ PROFILES = {"S": (2.0, 1.0, -2.56), "M": (1.0, 1.0, 0.0), "L": (0.5, 2.0, 2.56)}
 STATES = ("running", "paused", "suspended", "queued", "migrating", "migrated")
 
 
+def valid_offer(offer):
+    """A migration offer's numbers within what a server sends: positive period and weight, a finite quality."""
+    number = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    release = offer.get("next_release")
+    return (number(offer.get("period")) and 0.1 <= offer["period"] <= 60 and number(offer.get("weight"))
+            and 0 < offer["weight"] <= 16 and number(offer.get("quality")) and isinstance(offer.get("next_keyframe"), int)
+            and offer["next_keyframe"] >= 0 and isinstance(offer.get("bytes"), int) and 0 < offer["bytes"] <= 1 << 30
+            and (release is None or number(release)))
+
+
 def tensors_to(value, device):
     """A user's cached features (nested dicts of tensors, capacity.row_of) moved to `device`."""
     if isinstance(value, dict):
@@ -121,6 +136,7 @@ class User:
         self.profile, self.state, self.idle = profile, "running", False  # SplatVisor
         self.last_message, self.state_bytes = None, 0  # the last SSU1 result (for snapshots); cached features' size
         self.decoding, self.next_release = 0, None  # JPEGs on the decoder threads; the next capture's time
+        self.idle_suspended = False  # suspended by its own page going to the background, not by the operator
 
 
 class Engine:
@@ -283,7 +299,8 @@ class Server:
     def load(self, extra=0.0):
         """The GPU share the running sessions take (paused, suspended and queued ones take none) and the incoming
         migrations reserve, plus `extra`."""
-        running = sum(self.service_estimate / user.period for user in self.users.values() if user.state == "running")
+        running = sum(self.service_estimate / user.period for user in self.users.values()
+                      if user.state in ("running", "migrating"))  # a migration that fails resumes here
         incoming = sum(self.service_estimate / p["offer"]["period"] for p in self.pending.values() if p["running"])
         return running + incoming + extra
 
@@ -433,7 +450,8 @@ class Server:
         if incoming:  # its reservation already counted in the load
             state = "running" if offer["state"] == "running" else offer["state"]
         else:
-            state = "running" if self.fits(period) else "queued" if args.overcommit else None
+            queue = any(u.state == "queued" for u in self.users.values())  # a join does not overtake the queue
+            state = "running" if self.fits(period) and not queue else "queued" if args.overcommit else None
         if state is None or len(self.users) >= args.max_users:
             self.rejected += 1
             self.broadcast({"event": "rejected", "load": self.load()})
@@ -483,7 +501,7 @@ class Server:
                     elif event.get("event") == "profile":  # a user resizing its own session
                         reply = await self.command({"cmd": "profile", "rank": rank, "profile": event.get("profile")})
                         if not reply["ok"]:
-                            await self.safe_send(socket, json.dumps({"event": "refused", "t": now(), **reply}))
+                            await self.safe_send(socket, json.dumps({**reply, "event": "refused", "t": now()}))
         except Exception:
             pass
         finally:  # any close code (1000, 1001, or a dropped connection) is a leave
@@ -531,6 +549,7 @@ class Server:
             return None
         if state == "running" and not self.fits(user.period):
             return "the GPU is full"
+        user.state = state  # first, so that the load counts it and a JPEG still decoding is dropped (decoded())
         if state in ("paused", "suspended", "queued"):
             self.stop_capture(user)
         if state == "suspended" and user.previous is not None:
@@ -542,7 +561,6 @@ class Server:
             await self.on_gpu(to_host)
         if old == "suspended" and user.previous is not None:
             await self.on_gpu(lambda: setattr(user, "previous", tensors_to(user.previous, "cuda")))
-        user.state = state
         if state == "running":
             self.start_capture(user)
         await self.safe_send(user.socket, json.dumps({"event": "config", "t": now(), "period": user.period,
@@ -569,7 +587,9 @@ class Server:
             await self.wake(f"user {user.rank} back")
         if idle and user.state == "running":
             await self.set_state(user, "suspended")
-        elif not idle and user.state == "suspended":
+            user.idle_suspended = True
+        elif not idle and user.state == "suspended" and user.idle_suspended:  # not one the operator suspended
+            user.idle_suspended = False
             if await self.set_state(user, "running"):  # no room: wait in the queue
                 await self.set_state(user, "queued")
 
@@ -636,6 +656,8 @@ class Server:
         import websockets
         if not isinstance(url, str) or not url.startswith(("ws://", "wss://")):
             raise ValueError("migrate needs `to`, a ws:// URL of another server")
+        if not self.peer_allowed(url):
+            raise ValueError(f"{url} is not a peer (loopback, or one given with --peers)")
         if user.state not in ("running", "paused", "suspended") or user.previous is None:
             raise ValueError(f"cannot migrate a {user.state} session" if user.previous is not None else "no state yet")
         was, times = user.state, {"start": now()}
@@ -655,6 +677,8 @@ class Server:
             return buffer.getvalue()
         blob = await self.on_gpu(pack)
         times["packed"] = now()
+        if not user.active:  # left while its keyframe finished: nothing to move, nothing to reserve
+            raise ValueError("the user left")
         offer = {"event": "offer", "profile": user.profile, "period": user.period, "quality": user.quality,
                  "weight": user.weight, "state": was, "next_keyframe": user.next_keyframe,
                  "next_release": user.next_release if was == "running" else None, "bytes": len(blob)}
@@ -663,6 +687,8 @@ class Server:
                 await peer.send(json.dumps(offer))
                 answer = json.loads(await peer.recv())
                 times["reserved"] = now()
+                if answer["ok"] and not user.active:  # closing the socket drops the destination's reservation
+                    answer = {"ok": False, "error": "the user left"}
                 if answer["ok"]:
                     for start in range(0, len(blob), CHUNK):
                         await peer.send(blob[start:start + CHUNK])
@@ -687,6 +713,11 @@ class Server:
             await self.promote()
         return {"token": answer["token"], "bytes": len(blob), "times": times}
 
+    def peer_allowed(self, url):
+        """Where a session may be sent (its browser follows, camera included): loopback, or --peers."""
+        host = urllib.parse.urlparse(url).hostname
+        return host in ("127.0.0.1", "localhost", "::1") or any(url.rstrip("/") == p.rstrip("/") for p in self.args.peers)
+
     async def close_later(self, user, delay, code, reason):
         await asyncio.sleep(delay)
         if user.active:
@@ -695,11 +726,14 @@ class Server:
     async def handle_migrate(self, socket):
         """The destination side of a live migration."""
         token = None
+        if socket.request_headers.get("Origin") is not None:  # servers send none; a web page may not reserve room
+            await socket.close(4006, "origin not allowed")
+            return
         try:
             await self.wake("migration arriving")
-            offer = json.loads(await socket.recv())
+            offer = json.loads(await asyncio.wait_for(socket.recv(), 10.0))
             running = offer.get("state") == "running"
-            if offer.get("event") != "offer" or offer.get("profile") not in PROFILES:
+            if offer.get("event") != "offer" or offer.get("profile") not in PROFILES or not valid_offer(offer):
                 raise ValueError("bad offer")
             if offer.get("state") not in ("running", "paused", "suspended"):
                 raise ValueError(f"cannot take a {offer.get('state')} session")
@@ -711,12 +745,15 @@ class Server:
             self.pending[token] = {"offer": offer, "running": running, "previous": None, "t": now()}
             await socket.send(json.dumps({"ok": True, "token": token}))
             chunks = []
-            while True:
-                message = await socket.recv()
-                if isinstance(message, bytes):
-                    chunks.append(message)
-                elif json.loads(message).get("event") == "end":
-                    break
+
+            async def receive():
+                while True:
+                    message = await socket.recv()
+                    if isinstance(message, bytes):
+                        chunks.append(message)
+                    elif json.loads(message).get("event") == "end":
+                        return
+            await asyncio.wait_for(receive(), 30.0)  # an offer left open does not pin its reservation
             blob = b"".join(chunks)
             if len(blob) != offer["bytes"]:
                 raise ValueError(f"got {len(blob)} of {offer['bytes']} bytes")
@@ -731,13 +768,15 @@ class Server:
             await socket.send(json.dumps({"ok": True, "token": token}))
             asyncio.ensure_future(self.expire(token, 30.0))
         except Exception as error:
-            self.pending.pop(token, None)
-            await self.safe_send(socket, json.dumps({"ok": False, "error": str(error)}))
+            if self.pending.pop(token, None) is not None:
+                await self.promote()  # its reserved room goes to the queue
+            await self.safe_send(socket, json.dumps({"ok": False, "error": str(error) or type(error).__name__}))
 
     async def expire(self, token, delay):
         await asyncio.sleep(delay)
         if self.pending.pop(token, None) is not None:
             print(f"{time.strftime('%H:%M:%S')} migration {token[:6]}: nobody came, reservation dropped", flush=True)
+            await self.promote()
 
     # ---- SplatVisor: the whole process off the GPU ----
     async def cuda_checkpoint(self, *arguments):
@@ -810,9 +849,7 @@ class Server:
         return {"hibernated": True, "ms": ms, "reserved": reserved}
 
     async def wake(self, reason):
-        if not self.hibernated:
-            return {"hibernated": False}
-        async with self.gpu_lock:
+        async with self.gpu_lock:  # no unlocked shortcut: a hibernate in progress finishes first, then is undone
             if not self.hibernated:
                 return {"hibernated": False}
             start = now()
@@ -865,6 +902,8 @@ class Server:
         try:
             if cmd not in ("list", "snapshots", "hibernate", "wake"):
                 await self.wake(f"command {cmd}")
+            if user is not None and cmd in ("pause", "suspend", "resume"):
+                user.idle_suspended = False  # the operator's state; the page coming back does not undo it
             if cmd == "list":
                 reply["users"] = [self.state(u) for u in self.users.values()]
                 reply["load"], reply["service"] = self.load(), self.service_estimate
@@ -909,8 +948,19 @@ class Server:
             reply.update(ok=False, error=str(error))
         return reply
 
+    def control_allowed(self, socket, query):
+        """/control from a web page only from this server's own pages (or --allow-origin); tools send no Origin."""
+        headers = socket.request_headers
+        origin, host = headers.get("Origin"), headers.get("Host")
+        return origin is None or urllib.parse.urlparse(origin).netloc == host or origin in self.args.allow_origin
+
     async def handle_control(self, socket):
         query = urllib.parse.parse_qs(urllib.parse.urlparse(socket.path).query)
+        if not self.control_allowed(socket, query):
+            await socket.close(4006, "origin not allowed")
+            return
+        token = self.args.control_token
+        operator = token is None or secrets.compare_digest(query.get("token", [""])[0], token)
         self.controls[socket] = {"on": query.get("preview") == ["1"], "busy": False}
         await self.safe_send(socket, json.dumps({"event": "snapshot", "t": now(),
                                                  "users": [self.state(user) for user in self.users.values()],
@@ -925,7 +975,11 @@ class Server:
                 except ValueError:
                     continue
                 if isinstance(m, dict) and "cmd" in m:
-                    reply = await self.command(m)
+                    if operator or m["cmd"] in ("list", "snapshots"):
+                        reply = await self.command(m)
+                    else:
+                        reply = {"event": "reply", "id": m.get("id"), "cmd": m["cmd"], "rank": m.get("rank"),
+                                 "ok": False, "error": "needs the control token (/control?token=...)"}
                     await self.safe_send(socket, json.dumps({"t": now(), **reply}))
         except Exception:
             pass
@@ -995,7 +1049,7 @@ def main():
     parser.add_argument("--log", help="append every /control event as one JSON line")
     parser.add_argument("--overcommit", action="store_true",
                         help="SplatVisor: admit users while the GPU is full, queued until running sessions make room")
-    parser.add_argument("--auto-suspend", action=argparse.BooleanOptionalAction, default=True,
+    parser.add_argument("--auto-suspend", action=argparse.BooleanOptionalAction, default=False,
                         help="SplatVisor: suspend a session while its page is hidden, resume it when shown")
     parser.add_argument("--hibernate-after", type=float, default=0,
                         help="SplatVisor: seconds with no running session before the process leaves the GPU (0: never)")
@@ -1006,7 +1060,15 @@ def main():
                              "when its PID changes)")
     parser.add_argument("--cuda-checkpoint", default="cuda-checkpoint", help="NVIDIA's cuda-checkpoint binary")
     parser.add_argument("--snapshots", default="outputs/live/snapshots", help="SplatVisor: where snapshots are saved")
+    parser.add_argument("--control-token", help="SplatVisor: /control commands other than list need ?token=<this>")
+    parser.add_argument("--allow-origin", action="append", default=["http://localhost:5173", "http://127.0.0.1:5173"],
+                        help="a web page origin, besides this server's own, that may open /control (vite's by default)")
+    parser.add_argument("--peers", action="append", default=[],
+                        help="SplatVisor: a ws:// URL sessions may migrate to, besides loopback ones")
     args = parser.parse_args()
+    if (args.hibernate_after > 0 or args.preempt) and shutil.which(args.cuda_checkpoint) is None:
+        parser.error(f"--hibernate-after and --preempt need NVIDIA's cuda-checkpoint ({args.cuda_checkpoint} not found; "
+                     "bench/live.sh mounts it from $CUDA_CHECKPOINT)")
     if args.allow_weight and args.policy != "wfq":
         parser.error("--allow-weight needs --policy wfq")
     server = Server(args)
