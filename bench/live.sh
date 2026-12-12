@@ -36,12 +36,12 @@ case $MODEL in
       -v "$HOME/.cache/torch:/torch_home:ro" -v "$VIDEO:$VIDEO:ro" "${EXTRA[@]}" -w "$REPO" \
       "${STREAMSPLAT_IMAGE:-streamsplat:5d686e9}" python -O bench/live_server.py --port "${PORT:-8765}" --video "$VIDEO" \
       "${ARGS[@]}" ;;
-  streamvggt) SRC=$(readlink -f third_party/StreamVGGT/src) WEIGHTS=streamvggt/model.safetensors PORT=${PORT:-8766} ;;
-  cut3r) SRC=$(readlink -f third_party/TTT3R/src) WEIGHTS=cut3r/cut3r_512_dpt_4_64.state_dict.pt PORT=${PORT:-8767} ;;
+  streamvggt) SRC=$(readlink -m third_party/StreamVGGT/src) WEIGHTS=streamvggt/model.safetensors PORT=${PORT:-8766} ;;
+  cut3r) SRC=$(readlink -m third_party/TTT3R/src) WEIGHTS=cut3r/cut3r_512_dpt_4_64.state_dict.pt PORT=${PORT:-8767} ;;
   *) echo "--model must be streamsplat, streamvggt or cut3r, not $MODEL"; exit 2 ;;
 esac
 # One repository's src/ per container: StreamVGGT and TTT3R both ship top-level dust3r and croco packages
-WEIGHTS=$(readlink -f "third_party/weights/$WEIGHTS")
+WEIGHTS=$(readlink -m "third_party/weights/$WEIGHTS")
 [ -d "$SRC" ] && [ -f "$WEIGHTS" ] || { echo "$SRC or $WEIGHTS is missing (./reproduce.sh setup, then build)"; exit 1; }
 exec docker run --rm --init --name "${NAME:-splatserve-live-$MODEL}" --gpus all --network host --ipc=host \
   --user "$(id -u):$(id -g)" -e HOME=/tmp -e HF_HUB_OFFLINE=1 -e PYTHONUNBUFFERED=1 -e PYTHONPATH="$SRC" \
