@@ -47,4 +47,5 @@ exec docker run --rm --init --name "${NAME:-splatserve-live-$MODEL}" --gpus all 
   --user "$(id -u):$(id -g)" -e HOME=/tmp -e HF_HUB_OFFLINE=1 -e PYTHONUNBUFFERED=1 -e PYTHONPATH="$SRC" \
   -v "$REPO:$REPO:ro" -v "$REPO/outputs:$REPO/outputs" -v "$SRC:$SRC:ro" -v "$WEIGHTS:$WEIGHTS:ro" \
   -v "$VIDEO:$VIDEO:ro" "${EXTRA[@]}" -w "$REPO" "${RECON_IMAGE:-recon:05682bc-edd6d8c}" \
-  python -O bench/live_server.py --model "$MODEL" --weights "$WEIGHTS" --port "$PORT" --video "$VIDEO" "${ARGS[@]}"
+  python -O bench/live_server.py --model "$MODEL" --weights "$WEIGHTS" --port "$PORT" --video "$VIDEO" \
+  --snapshots "outputs/live/snapshots/$MODEL" "${ARGS[@]}"
