@@ -112,6 +112,7 @@ The new links need a fresh viewer build (`cd viewer && npm run build`).
 - Suspend and snapshot were checked for every model, and a server refuses a snapshot or a migrating session from another model.
   Migration between two servers of the same point-map model, and hibernation of a point-map server, have not been run.
   `bench/live.sh` keeps each point-map model's snapshots in its own folder, `outputs/live/snapshots/<model>/`.
+- With the three servers up, 8766 is StreamVGGT's: a second StreamSplat server to migrate to goes on another port, e.g. `PORT=8768 NAME=splatserve-b bash bench/live.sh`, and `ws://127.0.0.1:8768` replaces `8766` in SplatVisor's migration examples below.
 - The quality on the user page (`--quality`, 17.7 dB by default) is StreamSplat's.
   No PSNR was measured for StreamVGGT or CUT3R, so their user pages show it as not measured.
 - Checked on 2026-12-12 (functional, not a measurement): each server alone, and the three together, served 2 headless users for 30 s with `probes/live_client.py` (LIVE_CLIENT_OK, no traceback).
