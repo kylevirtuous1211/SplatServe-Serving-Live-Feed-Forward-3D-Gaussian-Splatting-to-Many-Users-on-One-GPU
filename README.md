@@ -107,9 +107,13 @@ The new links need a fresh viewer build (`cd viewer && npm run build`).
   `bench/recon_engines.py` draws the current view's depth as one Gaussian per 2x2 pixels in StreamSplat's update format, so the browser needs no change.
 - StreamVGGT keeps frame 0 and the latest `--window` frames (9 by default) in its caches, and takes its depth from the depth head.
   CUT3R runs in fp32 with the authors' update rule `cut3r`.
-- Opacity comes from the model's confidence, so regions it is unsure of, often the sky and far buildings, fade into the grey background.
-- Suspend, snapshot and migration work for every model; a server refuses a snapshot or a migrating session from another model.
-- The quality on the user page (`--quality`, 17.7 dB by default) is StreamSplat's; no PSNR was measured for StreamVGGT or CUT3R.
+- Opacity comes from the model's confidence, so regions it is unsure of fade into the grey background.
+  These are often the sky and far buildings, and with CUT3R also near surfaces without texture, such as a plain white wall.
+- Suspend and snapshot were checked for every model, and a server refuses a snapshot or a migrating session from another model.
+  Migration between two servers of the same point-map model, and hibernation of a point-map server, have not been run.
+  `bench/live.sh` keeps each point-map model's snapshots in its own folder, `outputs/live/snapshots/<model>/`.
+- The quality on the user page (`--quality`, 17.7 dB by default) is StreamSplat's.
+  No PSNR was measured for StreamVGGT or CUT3R, so their user pages show it as not measured.
 - Checked on 2026-12-12 (functional, not a measurement): each server alone, and the three together, served 2 headless users for 30 s with `probes/live_client.py` (LIVE_CLIENT_OK, no traceback).
   `probes/recon_gaussians_check.py` checks the conversion on the CPU in the recon image.
 
