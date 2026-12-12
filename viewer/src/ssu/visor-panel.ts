@@ -104,6 +104,11 @@ export class VisorPanel {
         this.draw(s.rank);
     }
 
+    // After a reconnect the server's snapshot lists every session: rows of sessions it no longer has go.
+    keepOnly(ranks: number[]) {
+        for (const r of [...this.rows.keys()]) if (!ranks.includes(r)) this.remove(r);
+    }
+
     remove(rank: number) {
         this.rows.get(rank)?.remove();
         this.rows.delete(rank);
@@ -155,7 +160,7 @@ export class VisorPanel {
             <button data-k="suspend"${s.state === 'suspended' ? ' disabled' : ''} title="狀態搬到主機記憶體">休眠</button>
             <button data-k="snap" title="存下目前的 3D 狀態">快照</button>
             <select data-k="restore" title="把快照還原到這位使用者"><option value="">還原…</option>${this.snapshots.map((n) => `<option>${n}</option>`).join('')}</select>
-            ${this.peers.length ? `<select data-k="migrate" title="live migration：搬到另一個 server"><option value="">搬到…</option>${this.peers.map((p) => `<option>${p}</option>`).join('')}</select>` : ''}
+            ${this.peers.length ? '<select data-k="migrate" title="live migration：搬到另一個 server"><option value="">搬到…</option></select>' : ''}
             <button data-k="evict" title="中斷這位使用者">踢出</button>
           </span>`;
         const q = (k: string) => row.querySelector(`[data-k="${k}"]`) as HTMLElement;
@@ -171,6 +176,12 @@ export class VisorPanel {
             void this.run({ cmd: 'profile', rank, profile: p }, `user ${rank} 改成規格 ${p}`).then((r) => { if (!r.ok) this.draw(rank); });
         };
         const migrate = q('migrate') as HTMLSelectElement | null;
+        for (const p of migrate ? this.peers : []) {   // from the URL: text, never markup
+            const option = document.createElement('option');
+            option.value = p;
+            option.textContent = p;
+            migrate!.append(option);
+        }
         if (migrate) migrate.onchange = async () => {
             const to = migrate.value;
             if (!to) return;
