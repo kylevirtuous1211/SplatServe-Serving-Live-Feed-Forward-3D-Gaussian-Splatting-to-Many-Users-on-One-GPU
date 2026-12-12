@@ -302,6 +302,10 @@ class Server:
         """Whether one more running session at `period` keeps the load within --admission-margin (G19)."""
         return self.load(self.service_estimate / period - minus) <= self.args.admission_margin
 
+    def quality(self, profile):
+        """The dB shown to a user at `profile`: StreamSplat's (G24); None (not measured) for the point-map models."""
+        return self.args.quality + PROFILES[profile][2] if self.args.model == "streamsplat" else None
+
     def state(self, user):
         return {"rank": user.rank, "join": user.join, "period": user.period, "quality": user.quality,
                 "profile": user.profile, "state": user.state, "weight": user.weight, "idle": user.idle,
@@ -457,7 +461,7 @@ class Server:
         except ValueError:
             await socket.close(4002, "bad weight")
             return
-        user = User(rank, socket, now(), period, offer.get("quality", args.quality + PROFILES[profile][2]), weight, profile)
+        user = User(rank, socket, now(), period, offer.get("quality", self.quality(profile)), weight, profile)
         user.state = state
         if incoming:
             user.previous, user.next_keyframe = incoming["previous"], offer["next_keyframe"]
@@ -592,7 +596,7 @@ class Server:
             return "the GPU is full"
         smaller = period > user.period
         user.profile, user.period = profile, period
-        user.quality = self.args.quality + PROFILES[profile][2]
+        user.quality = self.quality(profile)
         user.weight = PROFILES[profile][1]
         if self.stride:
             with self.cond:
@@ -989,7 +993,8 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--static", help="the viewer's built files, served over HTTP on the same port")
     parser.add_argument("--period", type=float, default=1.0, help="seconds between a user's keyframes")
-    parser.add_argument("--quality", type=float, default=17.7, help="dB shown to users (G24: novel frames at 1 Hz)")
+    parser.add_argument("--quality", type=float, default=17.7,
+                        help="streamsplat: dB shown to users (G24: novel frames at 1 Hz)")
     parser.add_argument("--model", choices=["streamsplat", "streamvggt", "cut3r"], default="streamsplat")
     parser.add_argument("--window", type=int, default=9,
                         help="streamvggt: frames kept in the KV caches besides frame 0 (G37's trimmed cache)")
