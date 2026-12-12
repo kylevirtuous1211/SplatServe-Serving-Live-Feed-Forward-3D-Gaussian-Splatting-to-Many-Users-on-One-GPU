@@ -34,10 +34,12 @@ def ssu_header(data):
 
 async def user(index, args, frames, results):
     import websockets
-    record = results[index] = {"admitted": None, "captures": 0, "results": [], "errors": [], "rejected": False}
+    record = results[index] = {"admitted": None, "captures": 0, "results": [], "errors": [], "rejected": False,
+                               "capture_t": {}, "connect": None}
     await asyncio.sleep(index * args.stagger)
     try:
         async with websockets.connect(args.url + "/user", max_size=None, origin="http://localhost:5173") as socket:
+            record["connect"] = time.time()
             deadline = time.time() + args.duration
             while time.time() < deadline:
                 try:
@@ -49,7 +51,8 @@ async def user(index, args, frames, results):
                     if header["user"] != record["admitted"]["rank"]:
                         record["errors"].append(f"result for user {header['user']}")
                     record["results"].append({"keyframe": header["keyframe"], "recv": time.time(), "bytes": len(message),
-                                              "server_end": header["server_end"], "release": header["release"]})
+                                              "server_end": header["server_end"], "release": header["release"],
+                                              "capture": record["capture_t"].get(header["keyframe"])})
                     await socket.send(json.dumps({"event": "shown", "keyframe": header["keyframe"]}))
                     continue
                 event = json.loads(message)
@@ -57,6 +60,7 @@ async def user(index, args, frames, results):
                     record["admitted"] = event
                 elif event["event"] == "capture":
                     record["captures"] += 1
+                    record["capture_t"][event["keyframe"]] = time.time()
                     await socket.send(frames[(index * 7 + event["keyframe"]) % len(frames)])
             await socket.close(args.close_code)
     except websockets.exceptions.ConnectionClosed as closed:
