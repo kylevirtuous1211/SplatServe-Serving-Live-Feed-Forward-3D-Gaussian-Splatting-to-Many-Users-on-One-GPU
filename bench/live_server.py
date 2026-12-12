@@ -503,6 +503,8 @@ class Server:
                 user.task.cancel()
             with self.cond:
                 self.jobs.pop(rank, None)
+            # on the GPU thread, after any update in flight writes it back; the User itself waits for the cyclic gc
+            self.on_gpu(lambda: setattr(user, "previous", None))
             del self.users[rank]
             self.broadcast({"event": "left", "rank": rank, "migrated": user.state == "migrated"})
             print(f"{time.strftime('%H:%M:%S')} user {rank} left ({len(self.users)} in service)", flush=True)
