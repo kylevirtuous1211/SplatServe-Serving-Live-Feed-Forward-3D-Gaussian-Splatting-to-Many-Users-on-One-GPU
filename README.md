@@ -31,10 +31,11 @@ Memory is not the limit: 14 users use 4,884 MiB, about 10% of the card.
 | `bench/` | The measurement harness. `capacity.py` runs N users; `sweep_lib.sh` holds the functions the runners share. |
 | `experiments/<study>/run_G<n>_<slug>.sh` | The runners of the four final experiments: G8 (quality of the released model), G12 (bf16 model), G15 (released against Opt), G16 (Opt+DepthBF16). Each writes its numbers to `outputs/` (untracked). |
 | `experiments/isolation/run_G21_heavy-user-round-robin.sh` | Issue #5's first step: does one user who sends keyframes too fast delay the others, and does serving the users in turn (`--policy rr`) stop it? |
+| `experiments/stateful-recon/` | The first step for two models that remember past frames: G37 (StreamVGGT) and G38 (CUT3R/TTT3R), each one user's per-frame time and memory on our GPU against the published speeds. Each runner's header holds its registration; `bench/streamvggt_step.py` and `bench/cut3r_step.py` hold the per-user step functions, `bench/recon_lib.sh` the measurement hygiene both share. |
 | `probes/` | Checks that the runners call before they time anything: model equivalence, and the server's scheduling (`scheduler_check.py`, `serve_policy_check.py`). |
 | `LOG.md` | The experiment log: question, command, number and what each entry overturns. Read an entry when you need the evidence for a number. |
 | `.claude/rules/` | Rules for coding agents, such as the check before every push. |
-| `docker/` | The StreamSplat image and the TeX image. |
+| `docker/` | The StreamSplat image, the recon image (StreamVGGT and CUT3R/TTT3R, for G37 and G38) and the TeX image. |
 | `docs/reports/progress_2026-11/` | The report's LaTeX source and figures. |
 | `reproduce.sh` | Fetch, build, check and rerun everything below. |
 | `viewer/` | The browser side (#3): WebSplatter plus the user page and the monitor of #20, and a fake server to develop them without a GPU. See [Browser viewer](#browser-viewer). |
@@ -48,11 +49,11 @@ Memory is not the limit: 14 users use 4,884 MiB, about 10% of the card.
 
 ## Reproduce
 
-You need Linux, an NVIDIA GPU, Docker with the NVIDIA Container Toolkit, git, curl, unzip, Python 3 and about 35 GB of disk.
+You need Linux, an NVIDIA GPU, Docker with the NVIDIA Container Toolkit (and BuildKit), git, curl, unzip, Python 3 and about 55 GB of disk.
 
 ```bash
-./reproduce.sh setup        # fetch StreamSplat @ 5d686e9, the weights, the clip and DAVIS 2017; verify every sha256
-./reproduce.sh build        # build the StreamSplat image (about 20 minutes) and the TeX image
+./reproduce.sh setup        # fetch StreamSplat @ 5d686e9, StreamVGGT @ 05682bc, TTT3R @ edd6d8c, the weights, the clip and DAVIS 2017; verify every sha256
+./reproduce.sh build        # build the StreamSplat image (about 20 minutes), the recon image and the TeX image; convert CUT3R's checkpoint
 ./reproduce.sh smoke        # about 10 GPU minutes: PASS/FAIL against the published throughput and quality
 ./reproduce.sh experiments  # rerun the final experiments G8, G12, G15, G16 (about 3 GPU hours), then redraw the two figures
 ./reproduce.sh report       # rebuild the PDF from the committed sources and figures
@@ -65,11 +66,16 @@ You need Linux, an NVIDIA GPU, Docker with the NVIDIA Container Toolkit, git, cu
   After it, `git status docs/reports` shows whether the figures moved.
 - The numbers come from an RTX 6000 Ada. On another GPU, a gate registered for that GPU (G15, G16) may stop a runner; `LOG.md` gives each gate.
 - The AnySplat runs (G1 to G3, the first two rows of the sharing table) are not scripted; the tag's README says what they need.
+- G37 and G38 run in the recon image: `bash experiments/stateful-recon/run_G37_streamvggt-step0.sh` and `run_G38_cut3r-step0.sh`, each with `metrics` to recompute its numbers from `outputs/stateful-recon/`.
+  They start only after G36 has finished, and calibrate against its `depthbf16` step 0: `bash experiments/capacity/run_G36_driver-recheck.sh` writes it to `outputs/capacity/G36/`.
+  Where that runner is absent, `./reproduce.sh smoke` runs the same step 0 into `outputs/reproduce/smoke/`; put `G36_STEP0=outputs/reproduce/smoke/step0 G36_DONE=outputs/reproduce/smoke/metrics.json` in front of either runner to use it.
+  The two runners share a lock (`outputs/stateful-recon/.gpu.lock`), so they never run at the same time.
+  `build` converts CUT3R's checkpoint once, offline, into a plain state_dict (`third_party/weights/cut3r/cut3r_512_dpt_4_64.state_dict.pt`, its sha256 added to `third_party/weights/SHA256SUMS`); nothing loads the original checkpoint, because its loader can run code.
 
 ## Live server
 
 `bench/live_server.py` serves real browsers with the protocol of issue #20: `/user` (admitted, capture, SSU1 results; JPEG keyframes and `shown` back) and `/control` (dashboard events; `?preview=1` adds every result).
-It runs the configuration the capacity experiments found best: OptD with ViT-S depth (G16, G22, G23), admission at 0.89 of the measured rate and latest-wins queueing (G19), round-robin or weighted users (G21, G32, `--policy wfq`, `/user?weight=4`), staggered capture phases (G29), JPEG decoding off the GPU loop (G30) and q8 updates (G20).
+It runs the configuration the capacity experiments found best: OptD with ViT-S depth (G16, G22, G23), admission at 0.89 of the measured rate and latest-wins queueing (G19), round-robin or weighted users (G21, G32, `--policy wfq --allow-weight`, `/user?weight=4`), staggered capture phases (G29), JPEG decoding off the GPU loop (G30) and q8 updates (G20).
 
 ```bash
 bash bench/live.sh --static viewer/dist --log outputs/live/events.jsonl   # 127.0.0.1:8765, the GPU in the StreamSplat image
@@ -80,6 +86,93 @@ python probes/live_client.py --users 4 --duration 30                      # head
 - `--static` serves the viewer's built pages on the same port; the build must include `user.html` and `monitor.html` as entries.
 - Checked on 2026-12-09 with `probes/live_client.py` against the RTX 6000 Ada: 4 users at 1 Hz got 29 results each, e2e p50 about 53 ms; of 30 users connecting within 6 s, 22 were admitted (worst p95 0.48 s) and 8 refused with 4001.
 - Not a measurement: the numbers above come from one run each; a registered experiment is still to come.
+
+### Choosing a model
+
+Each model runs in its own server process and container on the same GPU, on its own port, and a user picks one by the link they open.
+
+```bash
+bash bench/live.sh --static viewer/dist --no-auto-suspend   # StreamSplat, 127.0.0.1:8765, StreamSplat image
+bash bench/live.sh --model streamvggt --no-auto-suspend     # StreamVGGT, 127.0.0.1:8766, recon image
+bash bench/live.sh --model cut3r --no-auto-suspend          # CUT3R, 127.0.0.1:8767, recon image
+ssh -N -L 8765:127.0.0.1:8765 -L 8766:127.0.0.1:8766 -L 8767:127.0.0.1:8767 <server>   # on each laptop
+```
+
+Each laptop then opens http://localhost:8765/, whose banner links the user page of each model: `user.html?server=ws://localhost:8765`, `8766` and `8767`.
+Only the StreamSplat server needs `--static`, because the pages reach the other two through `?server=`; `monitor.html?server=ws://localhost:8766` watches another server.
+The new links need a fresh viewer build (`cd viewer && npm run build`).
+
+- StreamVGGT and CUT3R are point-map models that remember past frames (G37, G38).
+  Each keyframe is one call of the step function checked bitwise against the authors' code (`bench/streamvggt_step.py`, `bench/cut3r_step.py`).
+  `bench/recon_engines.py` draws the current view's depth as one Gaussian per 2x2 pixels in StreamSplat's update format, so the browser needs no change.
+- StreamVGGT keeps frame 0 and the latest `--window` frames (9 by default) in its caches, and takes its depth from the depth head.
+  CUT3R runs in fp32 with the authors' update rule `cut3r`.
+- Opacity comes from the model's confidence, so regions it is unsure of fade into the grey background.
+  These are often the sky and far buildings, and with CUT3R also near surfaces without texture, such as a plain white wall.
+- Suspend and snapshot were checked for every model, and a server refuses a snapshot or a migrating session from another model.
+  Migration between two servers of the same point-map model, and hibernation of a point-map server, have not been run.
+  `bench/live.sh` keeps each point-map model's snapshots in its own folder, `outputs/live/snapshots/<model>/`.
+- The quality on the user page (`--quality`, 17.7 dB by default) is StreamSplat's.
+  No PSNR was measured for StreamVGGT or CUT3R, so their user pages show it as not measured.
+- Checked on 2026-12-12 (functional, not a measurement): each server alone, and the three together, served 2 headless users for 30 s with `probes/live_client.py` (LIVE_CLIENT_OK, no traceback).
+  `probes/recon_gaussians_check.py` checks the conversion on the CPU in the recon image.
+
+### SplatVisor: each user's session managed like a virtual machine
+
+The live server keeps one session per user: the feature cache StreamSplat carries from one keyframe to the next (24.3 MiB on the GPU) plus a share of the GPU.
+SplatVisor gives each session the lifecycle a hypervisor gives a VM:
+
+| Verb | What happens | VM analogue |
+|---|---|---|
+| profile `S` / `M` / `L` | one keyframe every 2 / 1 / 0.5 s, weight 1 / 1 / 2 in `wfq`; admission counts the new rate (`/user?profile=L`, or resize while running) | vGPU profile, live resize |
+| pause / resume | no more keyframes; the state stays on the GPU; resume continues from it | pause |
+| suspend | the state moves to host memory and the GPU memory is returned; resume moves it back | suspend to RAM, ballooning |
+| auto-suspend | a page that goes to the background (`visibilitychange`) is suspended; back in front, it resumes or queues | idle reclaim |
+| `--overcommit` | a user who does not fit waits in a queue instead of a 4001 refusal; the oldest waiting session starts when room frees | overcommit with admission |
+| snapshot / restore | the state and the last result are saved to `--snapshots`; restore loads them into any session and sends the picture at once | VM snapshot |
+| evict | closes the session (4003) | destroy |
+| hibernate / wake | the whole server process leaves the GPU: NVIDIA's `cuda-checkpoint` copies every GPU allocation (model, CUDA graphs, paused sessions) to host memory and releases the GPU, while the CPU side keeps the sockets; a user joining wakes it. `--hibernate-after s` does it when no session has run for s seconds | VM suspend (transparent, the whole machine) |
+| preempt | `--preempt outputs/live/batch.pid`: a best-effort GPU job (`bench/batch.sh`, here StreamSplat over a clip, unmodified) runs only while the server hibernates; a user joining checkpoints the job off the GPU before the server wakes, and hibernating restores it | spot / preemptible VMs |
+| migrate | the session moves to another server process: the destination reserves room, the keyframe in flight finishes, the features are copied, and the browser reconnects there with a token; keyframe numbers and capture times continue | live migration (stop-and-copy) |
+
+Sessions that are paused, suspended or queued do not count in the admission load.
+Commands come from the monitor's 工作階段 panel, from the user's own page (profile, idle), or from the CLI:
+
+```bash
+bash bench/live.sh --overcommit --static viewer/dist
+bash bench/splatctl.sh list                  # state, profile, period, weight, quality, feature bytes per session
+bash bench/splatctl.sh suspend 2             # also: pause, resume, evict, profile <rank> S|M|L
+bash bench/splatctl.sh snapshot 0 demo       # then: snapshots, restore <rank> demo
+bash bench/splatctl.sh migrate 0 ws://127.0.0.1:8766   # to a second server (PORT=8766 NAME=splatserve-b bash bench/live.sh)
+```
+
+Two levels of reclaiming GPU memory: suspend moves one session's 24.3 MiB and knows what it moves (application-aware); hibernate moves the whole process without the code knowing (transparent), about 2.7 GB including the CUDA context, and costs the next user a wake-up.
+Hibernation needs the `cuda-checkpoint` binary from [NVIDIA/cuda-checkpoint](https://github.com/NVIDIA/cuda-checkpoint) (`bin/x86_64_Linux`, driver 550 or newer): `CUDA_CHECKPOINT=/path/to/cuda-checkpoint bash bench/live.sh --hibernate-after 20`, then `bench/splatctl.sh hibernate|wake` by hand.
+Run on the host, the binary is refused (the server runs in a container's PID namespace), so live.sh mounts it into the container and the server toggles itself.
+
+Live migration is stop-and-copy because StreamSplat rewrites all of a session's features at every keyframe (pre-copy would send everything again), but nothing changes between two keyframes, so a copy that ends before the next capture loses none.
+The monitor offers 搬到… with `monitor.html?peers=ws://127.0.0.1:8766`.
+
+- Checked on 2026-12-11 (functional, not a measurement) with 3 headless users, the CLI, 26 idle connections and the two pages in real-GPU headless Chrome:
+  - pause and suspend dropped the planned load from 0.12 to 0.04, and suspend lowered allocated GPU memory from 1311 to 1286 MiB;
+  - profile L gave a 0.5 s period and 20.3 dB; a 28.2 MB snapshot restored as a 2.07 MB picture;
+  - with `--overcommit`, 19 sessions ran and 7 queued; an idle user was suspended and the first queued one started; a running user leaving started the next;
+  - the server logged no traceback.
+- Live migration, checked on 2026-12-11 (functional) with two servers on the same GPU and `probes/live_client.py`:
+  - one session moved back and forth 14 times: 24.3 MiB each, 48–108 ms from the command to the features loaded at the destination, the browser reconnected 2–6 ms after the event;
+  - no keyframe was lost (80 captures, 79 results, keyframe 0 has none) and results kept arriving 995–1010 ms apart;
+  - a destination that cannot be reached leaves the session running where it was;
+  - user.html follows a migration started from the monitor (real-GPU headless Chrome).
+- Hibernation, checked on 2026-12-11 (functional) on driver 595.91.07:
+  - with no running session for 10 s the server left the GPU in 1.1–1.3 s, and nvidia-smi listed no process (2704 MiB before);
+  - a user joining woke it in 0.77–0.82 s, and a paused session kept its state through hibernation (keyframes 1 to 30 with no new keyframe 0);
+  - hibernate is refused while a session runs; the monitor shows the server's state and has 整台休眠 / 喚醒.
+- Preemption, checked on 2026-12-11 (functional): with the server idle the batch job ran 22–23 updates/s and was the only process on the GPU; two users joining froze it in 1.14 s, and the server woke, 1.9 s in all before the first user was served; it did no update while the users were served (both got every result), and 10 s after they left it was restored in 0.69 s and continued at 22–23 updates/s. The monitor shows 批次工作 and its state.
+- Measured in G39 (LOG.md; runner `experiments/visor/run_G39_visor-costs.sh`, about 70 GPU minutes):
+  - suspend replies within 47 ms and the session's next result comes within 0.93 s of resume; the other users notice nothing;
+  - hibernate takes 1.0–1.1 s (2,312 MiB to no process) and wake 0.63–0.70 s; a user joining a hibernated server gets the first result 0.87 s later than on an awake one;
+  - 20 migrations under load (16 other users): 58–128 ms each, no keyframe lost, the other users' p95 95.9 → 98.7 ms;
+  - preemption: the batch job does nothing while users are served and runs at its full rate otherwise (1,088 updates per 120 s cycle, against 2,414 when sharing), but the first user waits 3.1 s (1.45 s without a batch job) and the users' p95 is 109 ms (60 ms without, 115 ms sharing). The tail's cause is not yet tested.
 
 ## Browser viewer
 
@@ -95,9 +188,11 @@ node ssu/fake-server.mjs --capacity 4 --sim-users 3     # ws://localhost:8765, t
 
 | Page | What it is |
 |---|---|
-| `http://localhost:5173/user.html` | One user (#20 `/user`): camera or test pattern, upload a JPEG on each `capture`, draw the results, send `shown` |
+| `http://localhost:5173/user.html` | One user (#20 `/user`): camera, a video file or the test scene, upload a JPEG on each `capture`, draw the results, send `shown` |
 | `http://localhost:5173/monitor.html` | The monitor (#20 `/control?preview=1`): users, refusals, GPU memory, load, per-user end-to-end p50/p95, and up to four users' pictures |
 
+- The pages show each update in 3D: the Gaussians at their real depths, seen through a narrow camera that turns around the scene (drag to turn, right-drag or Shift-drag to move, wheel to zoom, double-click to go back to StreamSplat's front view; buttons for front, side and top). `ssu_view=flat` gives G28's thin slab at 512 x 288, which measurement mode (`measure=...`, G28 and G33) keeps as its default; `controls=fly` gives WebSplatter's own camera.
+- Without a camera, the user page offers a video file from the computer or a test scene (a street drawn in perspective, the camera drifting); a flat picture would be reconstructed as a flat card.
 - The fake server answers every keyframe with one of G20's q8 recordings, read from `outputs/streaming/G20/record/q8/user<r>/<keyframe>.ssu` (G20's step 2 writes them; `--rec` points elsewhere). Its service time and GPU memory are made up at G16's scale.
 - `node ssu/check-fake-server.mjs` checks the protocol; `ssu/check-ssu.ts` checks the conversion (see its header).
 - Add `ssu_gpu=1` to a page's URL to evaluate the Gaussians on the GPU (G33: 0.5 ms of CPU per update instead of 8-9 ms), and `ssu_interp=replay` to replay the motion between the two keyframes of each update over one period. The CPU path (G28) stays the default.
@@ -119,6 +214,8 @@ The browser renderer [WebSplatter](https://github.com/websplatter/WebSplatter) i
 | [LPIPS](https://github.com/richzhang/PerceptualSimilarity) and [torchvision](https://github.com/pytorch/vision) VGG16 weights | BSD-2-Clause, BSD-3-Clause |
 | Test clip from [KITTI-360](https://www.cvlibs.net/datasets/kitti-360/), via AnySplat's examples | CC BY-NC-SA 3.0 |
 | [DAVIS 2017](https://davischallenge.org/davis2017/code.html) trainval 480p | CC BY-NC 4.0 |
+| [StreamVGGT](https://github.com/wzzheng/StreamVGGT) code and [weights](https://huggingface.co/lch01/StreamVGGT) | CC BY-NC-SA 4.0 |
+| [TTT3R](https://github.com/Inception3D/TTT3R) code and the [CUT3R](https://github.com/CUT3R/CUT3R) weights; the recon image's compiled curope kernel derives from them | CC BY-NC-SA 4.0 |
 
 ## License
 

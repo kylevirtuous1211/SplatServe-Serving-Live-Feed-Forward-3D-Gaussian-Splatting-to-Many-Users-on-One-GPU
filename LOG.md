@@ -2306,6 +2306,536 @@ Nothing. It extends G28: the CPU part G28 measured is now optional.
 
 ---
 
+## G35 - G32's premium users kept a short tail by winning pass ties on rank, not by their weights: simulated, their worst p95 is 0.219 s only with ties by rank at ranks 0-5, and 0.807-0.824 s otherwise; G27's and G29's `elastic` arms without phase served and timed releases from before the configuration change, 1.0-3.4% of their updates in a replay, and no G27 or G29 run checked the releases still waiting at a leave
+
+**Question.**
+A review of the fixes on `fix/review-findings` found faults in the code that G27, G29 and G32 measured with.
+Which of their claims do the faults touch?
+For G32's premium tier, which a CPU simulation can replay, how short is the premium users' tail once equal passes no longer go to the lower rank?
+For G27 and G29, replayed on a virtual clock as G29's predictions were, how many updates did the back-filled releases make, and is any release left waiting at a leave in the arms whose latencies stand?
+
+**Setup.**
+- Lane: a correction from CPU probes in the StreamSplat image, at this entry's commit; no GPU run and no registration.
+- The faults, each fixed on this branch:
+  - `Stride` (G32, at fa7e306) ordered equal passes by the lower rank, so G32's 6 premium users, ranks 0-5, won every tie with a best-effort user.
+    Since 03599ca the older release wins a tie.
+  - `serve_elastic` without `--phase` (G27 at 78238a1, G29 at 42c7dec): a user whose configuration changed took its next release from its last one with the new period even when that fell before the change, and a user not yet served kept its schedule from its join.
+    Such releases were served and timed from before the decision that created them.
+    Since 23dac71 and 94dcda5 no release after a decision falls before it, the join's own release at the admission excepted.
+  - With and without `--phase`, a release already due at a configuration change and not yet served was replaced without a log line, and a release still waiting at a leave was never logged.
+    Since 83b5683 and 136a295 each is logged as a drop (`at_change`, `at_leave`) and counted per user in the summary (`dropped_at_change`, `dropped_at_leave`); `meets_slo` is unchanged.
+    Since 8e6ad33 a release within 1 ms of its user's leave counts as at the leave, because a release summed onto the leave in epoch seconds can land just short of it.
+  - With and without `--phase`, a leave and a join at the same instant each applied their own plan, so a configuration changed and changed back at that instant was logged as two reconfigurations, and with `--phase` the user was placed again.
+    In G27's scenarios and G29's `aligned` one, user r leaves as user r + 10 (light) or r + 25 (saturated) joins.
+    Since 6b9dd23 only the last plan of one check is applied.
+- Simulation (`probes/stride_check.py`, `tiers`): G32's `tiers` scenario on a batch-1 server with a fixed service of 1/15.7 s.
+  18 users at 1 Hz with phases staggered by rank / 18 s, 60 s, nothing dropped; the 6 users at weight 4 are ranks 0-5 (as G32 ran) or 12-17, the other 12 at weight 1.
+  Equal passes go to the older release (the rule now) or to the lower rank (`Stride.order(released, lambda rank: rank)`, the (pass, rank) order before 03599ca).
+  Metric: the worst per-user p95 latency of the weight-4 users, from release to the end of service, nearest rank, as G32's premium worst p95.
+- `probes/elastic_check.py` at this commit, and the same probe run against 5adf04e's `bench/` (develop before these fixes).
+  Its `no_backfill` asserts that every release served or dropped after a configuration decision is at or after it, the join's own release at the admission excepted.
+  Its backlog runs (updates 8x slower than the cells say, with and without upgrades) replay every release from the logged join and configurations and assert each was served or dropped once.
+  It replays the allocator with the joins and leaves of one instant as one plan, and asserts that 12 users at gap 8 for 3 s, 9 periods each, get 9 updates and no drop.
+- Replay (`probes/elastic_replay.py`): `serve_elastic` on a virtual clock with a fixed 44 ms update, as G29's predictions were made; ViT-S's cells at 40.2 ms with `elastic_check.py`'s qualities, and G27's 48 users and floors.
+  G27's light scenario with `floor` and `elastic`, and its saturated one with G29's four arms, joins aligned or with U(0, 2 s) jitter (seed 0).
+  Run at this commit (the rule now) and on 5adf04e's `bench/` (the old rule, as G27 and G29 measured it).
+  Metrics: updates, reconfigurations, releases dropped at a leave, and the worst per-user p95 latency (nearest rank).
+
+**Command.**
+```
+SS=$(readlink -f third_party/StreamSplat)
+check() {  # check <tree> <probe>: a CPU probe in the StreamSplat image, no GPU
+  docker run --rm --runtime runc --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONPATH="$SS" -w "$1" \
+    -v "$1:$1:ro" -v "$SS:$SS:ro" streamsplat:5d686e9 python "probes/$2"
+}
+check "$PWD" stride_check.py    # the four "worst p95 latency" lines, then STRIDE_OK
+check "$PWD" elastic_check.py   # ELASTIC_OK
+check "$PWD" elastic_replay.py  # the rule now: one line per scenario and arm
+OLD=$(mktemp -d); git archive 5adf04e bench | tar -x -C "$OLD"; mkdir "$OLD/probes"; cp probes/elastic_check.py probes/elastic_replay.py "$OLD/probes/"
+check "$OLD" elastic_check.py   # 5adf04e's server: AssertionError in no_backfill, exit 1
+check "$OLD" elastic_replay.py  # the old rule
+# G32's, G27's and G29's numbers quoted below, only where their runs' outputs/ are, the host that ran them:
+bash experiments/isolation/run_G32_weights.sh metrics
+bash experiments/capacity/run_G27_elastic-quality.sh metrics
+bash experiments/capacity/run_G29_phase.sh metrics
+```
+
+**Result.**
+Both probes pass at this commit (STRIDE_OK, ELASTIC_OK).
+
+| Equal passes go to | weight 4 at ranks 0-5 | weight 4 at ranks 12-17 |
+|---|---|---|
+| the lower rank (before 03599ca) | **0.219** | 0.807 |
+| the older release (now) | 0.824 | 0.807 |
+
+Worst p95 latency of the 6 weight-4 users in seconds, simulated.
+
+- Only the old rule with the premium users at ranks 0-5, G32's layout, gives them a short tail: 0.219 s, between the worst p95 G32 measured in its two runs (0.21 and 0.24 s).
+- Under the same old rule at ranks 12-17, or under the rule now at either place, they reach 0.807-0.824 s, under the 1 s SLO by less than 0.2 s with no variance in service time.
+- The two rules differ only in how equal passes are ordered, so the gap between 0.219 and 0.824 s is that rule alone; which ties decide it is not measured here.
+- The tip's `elastic_check.py` against 5adf04e's server fails in `no_backfill`: an update served after a configuration change has its release before the change.
+  At this commit it passes, with drops logged at changes and at leaves in its backlog runs.
+
+| scenario | arm | old rule | rule now | measured (G27, G29) |
+|---|---|---|---|---|
+| light | `elastic` | 3,558 | 3,464 | 3,556-3,558 |
+| aligned | `elastic` | 2,936 | 2,835 | 2,935-2,937 |
+| aligned | `elastic-phase` | 2,902 | 2,902 | 2,902 |
+| jitter | `floor-phase` | 2,198 | 2,198 (1) | 2,200 |
+| jitter | `elastic` | 2,910 | 2,880 (4) | 2,915-2,917 |
+| jitter | `elastic-phase` | 2,892 | 2,892 (2) | 2,891 |
+
+Updates in the replay of G27 and G29, and in brackets the releases dropped at a leave under the rule now; the other four arms serve the same updates under both rules and drop none.
+
+- The old rule reproduces what G27 and G29 measured: the same admissions (48 / 0, 39 / 9, 38 / 10), G27's reconfigurations exactly (133 light, 148 saturated), and every arm's updates within 0.3%.
+  Its worst p95 is within 0.03 s of the measured one in the `floor` and phase arms, and 0.05-0.15 s under it in the unphased `elastic` arms.
+- Under the rule now the unphased `elastic` arms serve 1.0-3.4% fewer updates (light 3,464 against 3,558, aligned 2,835 against 2,936, jitter 2,880 against 2,910): the back-filled releases.
+  The phase arms' counts do not move, so under the rule now phase serves 0.4-2.4% more updates than no phase (aligned 2,902 against 2,835, jitter 2,892 against 2,880).
+- Reconfigurations under the rule now are 57 light and 86 saturated, against 133 and 148: the rest were changes undone at the same instant.
+  With jitter no leave meets a join, and both rules give 145.
+- Under the rule now 1, 2 and 4 releases are still waiting at a leave in jitter `floor-phase`, `elastic-phase` and `elastic`, and none in the other seven arms; the old rule discarded them without a line.
+- Under the rule now the unphased `elastic` worst p95 falls from 0.864 to 0.792 s aligned and from 0.986 to 0.343 s with jitter; the aligned `elastic-phase` moves from 0.146 to 0.165 s.
+
+**Null.**
+- For the simulation: the old rule with G32's layout, which has to reproduce G32's measured premium tail before the simulation can say anything about the new rule; it does (0.219 s against 0.21 and 0.24 s).
+- For the elastic faults: the same probe on the fixed server, which passes.
+- For the replay: the old rule on 5adf04e's `bench/`, which has to reproduce G27's and G29's admissions, reconfigurations and update counts before the rule now can be compared with it; it does.
+
+**Cost.**
+103 s of wall clock for the five probe runs; no GPU.
+
+**What it overturns.**
+- G32's premium claim, that under 15% overload weights keep 6 premium users at weight 4 within the SLO at worst p95 0.16-0.24 s (title, P4), is not supported: the short tail rests on the rank tie-break.
+  With ties by release the simulation gives 0.807-0.824 s, and whether the GPU, whose service varies, keeps that under 1 s is for the re-run.
+  G32's runner now runs the release rule; its re-run is pending.
+- G32's weighted shares (0.99-1.02 of each user's weighted share in `shares`) are not affected: the tie rule only orders users with equal passes, and the served counts follow the passes.
+- Withdrawn until re-run, because the `elastic` arms without `--phase` served and timed releases back-filled from before the configuration change:
+  - G27: elastic upgrades take the latency headroom with them, and one saturated `elastic` run of two fails (title, What it overturns), with P2's refutation (saturated `elastic` r1 at 1.000 s) and the `elastic` half of P4's (0.48-1.00 s);
+  - G29: without phase, elastic upgrades miss the SLO in 3 of 4 runs (title), with the `elastic` rows' worst p95 (0.918-1.062 s) and P4's jitter `elastic` refutation (1.059-1.062 s).
+  Every other latency, update count and utilisation of those `elastic` arms goes with them, and so does G27 P5 (light `elastic` 25 points of utilisation above `floor`, busy share 0.91), whose GPU time included the back-filled updates.
+  In the replay under the rule now the jitter `elastic` arm passes at 0.343 s, so G29's "random joins do not save the unphased server" may not survive the re-run.
+- G29's "What phase costs", that the elastic arms serve about 1% fewer updates with phase (2,891-2,902 against 2,915-2,935), the releases skipped when a re-placed user's next release moves later, is not supported.
+  The unphased counts include back-filled releases, and under the rule now the replay gives phase 0.4-2.4% more updates.
+  Phase's other cost, the first keyframe's wait (0.36-0.50 s), stands.
+- G27's reconfigurations (133 light, 148 saturated) count changes undone at the same instant; under the rule now the replay gives 57 and 86.
+- Not affected: G27's and G29's admissions and qualities (the allocator's decisions, replayed offline in both), and the latencies and update counts of the `floor`, `floor-phase` and `elastic-phase` arms as measured.
+  Without upgrades no configuration changes, `--phase` places every release after a change at or after it, and a release replaced at a change or left at a leave was not served before the fixes either, so logging it as a drop changes no latency.
+  So G29's latency comparison of `floor` against `floor-phase` stands, as do the phase arms' worst p95 (P3).
+- Not checked in any G27 or G29 run: their pass rule asks for every release before its leave served, but the summary expected no count from an elastic user, so a release left at a leave or replaced at a change failed no run; their passes rest on p95, exit code and OOM only.
+  The replay under the rule now leaves 1 and 2 releases waiting at a leave in jitter `floor-phase` and `elastic-phase`, so G29 P2 (every phase run passes, 8 of 8) holds on p95 only, and the registered rule would fail those runs if the GPU did the same.
+  The `floor` passes of G27 and G29 and the aligned phase passes are unchecked too, though the replay leaves no release at a leave in them.
+  A re-run reports `dropped_at_leave` and `dropped_at_change` per user beside the pass, which `meets_slo` still does not use.
+
+---
+
+## G39 - SplatVisor's mechanisms on the live server: a session suspends in 47 ms and resumes by its next keyframe; the whole process leaves the GPU in 1.0-1.1 s (2,312 MiB to 0) and wakes in 0.63-0.70 s, which delays a joining user's first result by 0.87 s; a session migrates between two servers in 58-128 ms with no keyframe lost; preempting a batch job gives it the GPU only while nobody is served, at its full rate, but costs the first user 3.1 s and leaves a p95 tail of 109 ms (C0 60 ms)
+
+**Question.**
+PR #36 gives each user's session a VM's lifecycle on the live server (suspend, migrate) and takes the whole process off the GPU with NVIDIA's cuda-checkpoint (hibernate, preempting a best-effort job).
+What does each cost the users, and what does it return?
+Two levels of reclaiming GPU memory are compared: suspend moves one session's features and knows what they are (application-aware); hibernate moves every allocation of the process without the code knowing (transparent).
+
+**Setup.**
+- Lane: exploratory; registered and approved on 2026-12-11 (plan in the runner's header), run the same evening on the RTX 6000 Ada, driver 595.91.07, cuda-checkpoint 595.91.07.
+- Server: `bench/live.sh` defaults (OptD, ViT-S depth, round-robin, q8, 1 Hz, admission 0.89), a fresh server per run. Users: `probes/live_client.py` headless browsers on loopback.
+- A1: 8 users; one session suspended, resumed 5 s later, 10 times (ranks 0-7 in turn).
+- A2: an idle server hibernated and woken 10 times, 3 s apart; then 20 single-user joins, alternately to an awake and a hibernated server.
+- B: two servers with 8 users each, 60 s without migration, then a 17th user moved between them 20 times, 2.5-4.5 s apart (seed 39), so the command falls at random points of its period.
+- C: cycles of 60 s with 4 users and 60 s without, 2 cycles per run, 3 runs per arm, arms interleaved. C0: no batch job. C1: `bench/batch.sh` (StreamSplat updates over the capacity clip, as fast as it can) runs throughout, sharing the GPU. C2: the same job with `--hibernate-after 10 --preempt`: it runs only while the server hibernates.
+- Contamination: a run with a GPU process other than its own server(s) and batch job, or a mean CPU busy above 25%, is rerun. Bug checks: live_client's protocol checks, no traceback, and in C2 no batch progress while users are admitted.
+- Deviations from the plan:
+  - The runner's first pass stopped after A1 on a shell error in its log cleanup (`wait` on a killed logger under `set -e`); A1's outputs were complete and its contamination check was run by hand before the runner went on.
+  - C1's first two attempts were flagged contaminated by two runner faults, not by other work: the batch job's PID was not recorded (`docker inspect` finds a container's init, not its child, when the PID namespace is shared; now `docker top`), and PyTorch's default threads made the batch job alone spin about 24% of the 32 cores. The batch job now runs on 2 CPU threads (`torch.set_num_threads(2)`, `OMP_NUM_THREADS=2`): CPU busy 3.8%, the same 23 updates/s in a standalone check. Both attempts are kept as `c_C1_1_contaminated_*`; every reported run is clean.
+
+**Command.**
+```
+CUDA_CHECKPOINT=~/tools/cuda-checkpoint/cuda-checkpoint sg docker -c "bash experiments/visor/run_G39_visor-costs.sh"
+bash experiments/visor/run_G39_visor-costs.sh metrics      # outputs/visor/G39/metrics.json from the raw outputs
+```
+
+**Results.**
+
+A. Reclaiming GPU memory at two levels.
+
+| | suspend one session (A1) | hibernate the process (A2) |
+|---|---|---|
+| command to done | 47 ms at most (reply) | 1,008-1,120 ms |
+| back | resume reply, next result within 0.93 s | wake 631-698 ms |
+| GPU memory returned | allocator: 24.6-28.1 MiB per suspend; nvidia-smi: 10-14 MiB (350 MiB at the first, when the cache was emptied) | nvidia-smi: 2,312 MiB to no process |
+| what the next user sees | nothing (the other 7 users keep their results) | admitted after 0.77 s instead of 0.005 s; first result 2.46 s instead of 1.60 s (medians, 10 joins each) |
+
+B. Live migration under load (20 migrations).
+- 58-128 ms from the command to the features loaded at the destination, 24.3 MiB copied each time.
+- No keyframe lost in any migration; the migrated user's results 0.953-1.061 s apart around each migration (the period is 1 s).
+- The other 16 users: e2e p95 95.9 ms without migration, 98.7 ms with migrations every 3.5 s; p50 54.5 and 55.6 ms.
+
+C. Preempting a best-effort batch job (6 cycles per arm; medians over cycles).
+
+| | C0 no batch | C1 sharing | C2 preempted |
+|---|---|---|---|
+| users' e2e p50 / p95 | 54.9 / 59.7 ms | 109.8 / 114.5 ms | 57.3 / 109.4 ms |
+| connect to first result (median, max) | 1.45, 2.03 s | 1.71, 2.11 s | 3.14, 4.12 s |
+| batch updates/s while users are served | - | 17.9 | 0 (no progress line in any cycle) |
+| batch updates/s while nobody is | - | 22.0 | 22.8 |
+| batch updates per 120 s cycle | - | 2,414 | 1,088 |
+| GPU memory peak | 2,882 MiB | 5,190 MiB | 2,886 MiB |
+
+- In C2 a join waits for the batch job to be checkpointed (1,125-1,217 ms) and the server to wake (1.81-2.00 s in all), then the usual 1.45 s to the first result; the batch job is restored 565-661 ms after the server hibernates.
+- C2's p50 is C0's, but its p95 is C1's: about one result in seven takes 83-141 ms, spread over the whole cycle and over all users, not only after the wake (per keyframe, C2's medians are 55-62 ms from keyframe 1 on).
+  Not measured, a suspect: while awake the server runs `cuda-checkpoint --get-state` on the batch job every 0.5 s, a new process that loads the CUDA driver each time.
+
+**Predictions.**
+- P1 refuted in part: the suspend reply is at most 47 ms (≤ 100) and the next result comes within 0.93 s of the resume (≤ 1.2 s), but the allocator's drop is 24.6-28.1 MiB, outside 24.3 ± 1 MiB in 7 of 10 suspends (the other users' updates move the allocator between the two readings).
+- P2 holds: hibernate 1,008-1,120 ms (0.8-2.0 s), wake 631-698 ms (0.5-1.5 s), no process on the GPU while hibernated, the first result 0.87 s later than on an awake server (0.5-1.5 s).
+- P3 holds: 58-128 ms (40-200), 20 of 20 migrations with no keyframe lost and a gap ≤ 1.3 s, the other users' p95 2.8 ms higher (< 50).
+- P4 refuted: C1's p95 is 1.92 x C0's (≥ 1.5, holds) and the batch job runs at 1.04 x its standalone rate in C2 (≥ 0.9, holds), but C2's p95 is 1.83 x C0's (within ± 25% predicted) and its first result takes 3.14 s, up to 4.12 s (1-3 s predicted).
+
+**What it means.**
+- Application-aware and transparent reclaiming are two different tools: suspend frees one session's 24 MiB in tens of milliseconds and nobody else notices; hibernate frees all 2.3 GB but only when nobody is served, and the next user pays 0.87 s.
+- Migration is cheap here because StreamSplat's state is small and does not change between keyframes: stop-and-copy fits inside one period, so pre-copy is not needed.
+- Preemption gives the idle GPU to a batch job at its full rate (1,088 updates per cycle, 45% of sharing's 2,414) without the users sharing the GPU with it, but in this implementation the users pay 3.1 s on their first result and a 109 ms tail.
+  The tail is not a cost of preemption itself until the polling suspect is tested; that needs its own registered run.
+
+**Overturns.** Nothing earlier; G39 is the first measurement of PR #36's mechanisms. README's functional checks of 2026-12-11 are superseded by these numbers.
+
+**Files.** `experiments/visor/run_G39_visor-costs.sh`, `experiments/visor/g39.py`; raw outputs under `outputs/visor/G39/` (untracked).
+
+---
+
+## G37 - The released StreamVGGT reproduces v2's table 7 on the RTX 6000 Ada: memory grows 0.112 GB and time 3.9 ms per cached frame, and the fitted frame 40 takes 216-225 ms against 216; at our 518x294, a cache trimmed to frame 0 plus the latest W frames costs 68 ms per frame at W = 4 (80 ms in a repeat under another project's CPU load) and 209-212 ms at W = 64, a + b (W + 2) ms with a = 47-53 and b = 2.3-2.5 over the two repeats, while the authors' untrimmed 518x392 setting (every frame's outputs kept on the GPU, the default allocator) runs out of memory at frame 192 with 31 GB allocated and 50 GB reserved
+
+**Question.**
+How do the per-frame time and memory of the released StreamVGGT grow with the number of frames in its KV cache on the RTX 6000 Ada?
+In the authors' setting (518x392, one bf16 autocast over the sequence, three heads, outputs kept on the GPU, no trimming), does it reproduce v2's table 7?
+With the cache trimmed to frame 0 plus the latest W frames, what does one user's frame cost, and how much memory does each user hold?
+Registration one of plan `misty-painting-summit`, approved in plan mode on 2026-12-11.
+
+**Setup.**
+- Lane: exploratory (the learning lane).
+  The registration and its operational readings are in the runner header, committed before any number (88757a5).
+  Three fixes landed before any GPU run (08:45-08:47Z): 6ad578b (the metrics report each threshold's range and every run's reserved peak), 1bd07e0 (the guard that G36 has finished, and the GPU lock G37 and G38 share), 100b768 (the resident set no longer counts the profiled warm-up step's outputs).
+- Borrowed: StreamVGGT, arXiv 2507.11539v2 (2026-03-31), section 4.6.
+  Table 7 is the primary reference: on an A800 at 518x392 with FlashAttention-2, the last frame takes 63, 88, 120, 152, 184 and 216 ms at 1, 5, 10, 20, 30 and 40 frames, and memory grows 0.115 GB per frame.
+  Table 8 is a weaker one: frame 200 of 200 takes 733 ms untrimmed and 219-220 ms with 50-frame windows.
+  Code wzzheng/StreamVGGT @ 05682bc; weights `streamvggt/model.safetensors`, sha256 0ef9e440589d.
+- Data: the 64-frame KITTI-360 clip played back and forth to 200 frames, at 518x392 (the authors', the clip resized) and 518x294 (the server's 512x288 frame, resized bicubically).
+- Arms, as registered, all B = 1, bf16 autocast in one context over the sequence, `torch.inference_mode`, our `step()` (`bench/streamvggt_step.py`) after the equivalence check:
+  - step 0, the authors' setting: `full-392` (camera, depth and point heads, every frame's outputs kept on the GPU as `inference()` does, no trimming), 40 frames x 5 repeats (`full-392-40`, for R1 and R2) and 200 frames x 2 (R3); `w50-392`, the same with frame 0 plus the latest 50, 200 frames x 2 (table 8, reported only);
+  - step 1, only if R1-R3 all hold, the serving setting: `full-294` (camera and point heads, no outputs kept, no trimming) and `w4-294`, `w9-294`, `w16-294`, `w32-294`, `w64-294` (frame 0 plus the latest W), interleaved, 2 repeats of 200 frames.
+  - `full-294` is the matched control for each window arm: the same frames and the same `step()`, only the trimming differs.
+    Frames 1 to W + 1 have identical caches in both, an A/A floor.
+    Skipping the depth head is the serving setting, not the authors'.
+- Metrics: model time (CUDA events around the whole step, without upload and download), the aggregator alone (the paper does not say which it timed), wall time, trim time; peak allocated (reset every frame), reserved, cache bytes and the resident set after a 5-frame warm-up.
+  t(W), and likewise the aggregator, wall and trim figures, is the median of frames 100-200; c(W) is the cache bytes once the window is full.
+- Operational readings, fixed in the header before any number:
+  - The flash-only setting, `sdp_kernel(enable_flash=True, enable_math=False, enable_mem_efficient=False)`, wraps the aggregator alone.
+    Around the whole step it would stop every run in the camera head, which runs in fp32 with autocast off (`streamvggt.py:126`), while the flash kernel takes only fp16 and bf16; the DPT heads have no attention.
+    The authors' FA2 is the aggregator's attention, the one the SDPA check names, and the equivalence check runs `inference()` under the same flash-only aggregator.
+    The camera head keeps the default selection; the profiler found it on the fp32 memory-efficient kernel.
+    The user was told of this reading and did not object.
+  - Model time excludes the trimming; wall time covers the upload, `step()`, the trimming and the download of the point map, confidence and pose; trim time is timed on its own.
+  - Bounds stated as multiples are applied exactly: R2's are 157.5, 300 and 540 ms (the plan rounds the first to 158).
+    A GB is 1e9 bytes, and R3's t(40)/t(1) uses the fitted line.
+  - P4 compares t(W) with the same repeat's `full-294` fit over frames 5-200 at frame W + 2; N_m uses the run's resident set and largest transient; c(W) includes the camera cache.
+  - A contaminated run (another process on the GPU in its `smi.jsonl`) is rerun once; CPU load is not contamination.
+- The machine: G36 (PR #34) found it about 14% slower back to back than at G16 under driver 595.112.07, with a code change ruled out and the driver not separated from other host changes.
+  These are learning-lane numbers measured on that machine.
+  The calibration against G36 is their standard, and their absolute times are not comparable to entries before G36 without that caveat.
+- Hygiene and calibration (`bench/recon_lib.sh`): the 1-minute load stayed below 8 for the registered 10 minutes (10:22:11-10:32:01Z, load 0.1-1.0), no MPS daemon, idle SM clock 210 MHz (default clocks).
+  G16's step 0 (`depthbf16`, one user back to back) then ran at 14.13 updates/s against G36's `depthbf16` mean of 13.56, +4.2%, inside the registered 5%.
+- Bug checks (exit 3 on any failure) passed at 10:34:51Z, at both resolutions:
+  - `step()` in the authors' mode is bitwise equal to `inference()` on 12 frames (max relative difference 0 for pts3d, conf, depth and camera_pose); the one-frame shift gives 0.030-0.769 at 518x392 and 0.031-0.875 at 518x294 (bound >= 1e-2);
+  - W = 4 over 12 frames: all 7 trims correct, and dropping slot 0 on purpose fails every time;
+  - the profiler found global attention on the bf16 flash kernel; no NaN; smallest conf 1.0.
+- Run 2026-12-11 10:21:59-11:19:16Z: step 0 at 10:35-10:48Z (9 runs), step 1 at 10:49-11:19Z (12 runs), with a 15-minute wait for quiet CPU (10:51:26-11:06:07Z) after `w4-294_r1`.
+  Every `meta.json` is at 100b768, not dirty; image `recon:05682bc-edd6d8c`, sha256:adddf97cd384; driver 595.112.07; StreamVGGT 05682bc.
+- Contamination: none by the registered definition; `contaminated_runs` is empty, `_redo` and `_aborted` are empty, and `foreign_procs` is empty in all 21 runs.
+  `w4-294_r1` ran while two CPU-bound processes of another project raised the 1-minute load from 2.73 to 13.90.
+  CPU load is not contamination under the registration, so the run was kept and enters the metrics as it is: its t(W) is 79.6 ms against 67.7 in `w4-294_r2`, as G21 found CPU load can slow a run with an empty `foreign_procs`.
+  `full-294_r1` also ran slow in its first frames (load 2.44 at its start, no other GPU process): its A/A ratios are 0.71-0.93 against 0.99-1.05 in r2, and its fit's intercept 55.3 against 46.0 ms; the cause was not verified.
+
+**Command.**
+```
+bash experiments/stateful-recon/run_G37_streamvggt-step0.sh           # resumable; exit 2 at the gate, 3 on a failed bug check
+bash experiments/stateful-recon/run_G37_streamvggt-step0.sh metrics   # re-derives outputs/stateful-recon/G37/metrics.json and prints every number below
+python3 -m json.tool outputs/stateful-recon/G37/checks/calibration.json   # the calibration against G36
+python3 -m json.tool outputs/stateful-recon/G37/checks/equivalence.json   # the bug checks
+python3 -c 'import json,sys; w=json.load(open(sys.argv[1]))["step1"]["windows"]; [print(k, r, round(e["trim_ms"]/e["t_ms"], 3), round(e["wall_ms"]-e["t_ms"], 1)) for k in w for r, e in w[k].items()]' outputs/stateful-recon/G37/metrics.json   # trim time as a share of t(W), and wall minus t(W)
+python3 -c 'import json, sys, statistics as s; w = json.load(open(sys.argv[1]))["step1"]["windows"]; x = [int(k) + 2 for k in w]; [print("r" + r, "a", round(f.intercept, 1), "b", round(f.slope, 2), "R^2", round(s.correlation(x, y) ** 2, 3)) for r in "12" for y in [[w[k][r]["t_ms"] for k in w]] for f in [s.linear_regression(x, y)]]' outputs/stateful-recon/G37/metrics.json   # P5's fit for each repeat alone
+python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); w = m["step1"]["windows"]; [print(k, r, round(m["runs"][f"w{k}-294_r{r}"]["reserved_max_gb"], 2), round(n / 1e9, 2), round(m["runs"][f"w{k}-294_r{r}"]["reserved_max_gb"] * 1e9 / n, 3)) for k in w for r, e in w[k].items() for n in [e["resident_after_warmup"] + e["c_bytes"] + e["transient_max"]]]' outputs/stateful-recon/G37/metrics.json   # each window run's reserve, the allocated bytes N_m counts, and their ratio
+python3 -c 'import json, sys, statistics as s; f = s.linear_regression([5, 10, 20, 30, 40], [88, 120, 152, 184, 216]); line = lambda x: f.intercept + f.slope * x; print("table 7 line", round(line(10), 1), round(line(10) / 120, 3), round(f.slope, 2)); r = json.load(open(sys.argv[1]))["step0"]["R"]["R2"]["per_repeat"]; [print(k, round((v["40"]["fit_ms"] - v["10"]["fit_ms"]) / 30, 2), round(v["10"]["fit_ms"] / line(10), 3), round(120 - v["10"]["fit_ms"], 1)) for k, v in r.items()]' outputs/stateful-recon/G37/metrics.json   # R2's flag: table 7's own line at frame 10; per repeat, our slope, frame 10 against that line, and the shortfall from 120 ms
+```
+
+**Result.**
+
+Step 0, memory, `full-392-40` (n = 5; every value is identical in all five repeats):
+
+| | Measured | Table 7 |
+|---|---|---|
+| Peak allocated against frame, slope over frames 1-40 (R1) | 0.1124 GB per frame | 0.115 |
+| Cache per frame | 102,334,464 B, plus 262,144 B for the camera head | - |
+| Resident set after warm-up (fp32 weights 5.026 GB, plus the bf16 copies) | 6.863 GB | - |
+| Peak at frame 40 | 12.08 GB, the resident set plus 5.22 GB | 6.6 GB, definition not given |
+| Reserved, largest | 17.98 GB | - |
+
+Step 0, time, `full-392-40`: R2's linear fit of model time over frames 5-40, read at frames 1, 10 and 40 (ms; ratio to table 7):
+
+| Repeat | Frame 1 | Frame 10 | Frame 40 |
+|---|---|---|---|
+| r1 | 59.4 (0.94x) | 97.5 (0.81x) | 224.5 (1.04x) |
+| r2 | 73.4 (1.17x) | 106.3 (0.89x) | 215.7 (1.00x) |
+| r3 | 65.1 (1.03x) | 100.2 (0.83x) | 217.0 (1.00x) |
+| r4 | 70.9 (1.13x) | 104.6 (0.87x) | 217.0 (1.00x) |
+| r5 | 52.0 (0.83x) | 91.3 (0.76x) | 222.4 (1.03x) |
+| Table 7 | 63 | 120 | 216 |
+| R2's bound | 157.5 | 300 | 540 |
+
+- The raw per-frame model time over the five repeats is 1.19-1.39x table 7 at frame 1, 0.90-0.99x at 5, 0.76-0.91x at 10, 0.86-0.93x at 20, 0.95-0.99x at 30 and 0.98-1.08x at 40.
+- The aggregator alone is 0.84-1.02x, 0.65-0.72x, 0.58-0.72x, 0.72-0.79x, 0.84-0.86x and 0.88-0.97x at the same frames.
+
+Step 0, 200 frames at 518x392 (n = 2):
+
+| Run | Frames | Last frame, model / aggregator (ms) | R3's fit over frames 5-last: slope (ms per frame), R^2, t(40)/t(1) | Peak, largest (GB) | Peak minus resident, last frame (GB) | Reserved, largest (GB) |
+|---|---|---|---|---|---|---|
+| `full-392` r1 | 191, OOM at 192 | 884.3 / 863.2 | 3.905, 0.977, 3.34 | 30.96 | 24.09 | 50.17 |
+| `full-392` r2 | 191, OOM at 192 | 886.2 / 865.1 | 3.920, 0.975, 3.53 | 30.96 | 24.09 | 50.17 |
+| `w50-392` r1 | 200 | 257.6 / 236.3, 1.171x table 8's 220 | - | 14.30 | 7.44 | 23.27 |
+| `w50-392` r2 | 200 | 257.1 / 236.9, 1.169x | - | 14.30 | 7.44 | 23.27 |
+
+- Both untrimmed runs ran out of memory at frame 192, in the only condition run: the authors' setting, with every frame's outputs kept on the GPU, and PyTorch's default caching allocator.
+  At their peak they held 30.96 GB allocated, of which the cache at frame 191 was 19.6 GB, and 50.17 GB (47,842 MiB) reserved of the card's 49,140 MiB (51.53 GB).
+  The plan estimated about 31 GB allocated at frame 200 and expected it to fit; the 30.96 GB is at frame 191, about 32 GB at frame 200 by R1's 0.112 GB per frame, so the allocated part came close, but the reserve came within 1,298 MiB (1.36 GB) of the card's size.
+  Why the allocator's reserve grew that far was not tested, nor whether the cache alone, without the kept outputs or with another allocator setting, would last 200 frames.
+- With the OOM, `full-392` has no frame 200 to set against table 8's 733 ms.
+
+Step 1, 518x294 (n = 2 per arm, values for r1, r2):
+
+| W | t(W) (ms) | Aggregator (ms) | Wall (ms) | Trim (ms) | t(W) against `full-294`'s fit at W + 2 (P4) | A/A ratio, frames 1 to W + 1 | c(W) (GB) | Reserved, largest (GB) | N_c | N_m |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 4 | 79.6, 67.7 | 64.9, 54.4 | 82.1, 70.2 | 1.06, 1.06 | +13.4%, +11.0% | 0.71, 1.04 | 0.386 | 8.07 | 10, 12 | 108 |
+| 9 | 71.5, 72.6 | 58.3, 59.1 | 74.8, 76.1 | 1.99, 1.99 | -13.4%, -1.2% | 0.74, 1.05 | 0.771 | 9.19 | 11, 11 | 54 |
+| 16 | 87.9, 86.4 | 75.1, 74.0 | 92.7, 91.1 | 3.33, 3.33 | -12.0%, -5.1% | 0.83, 0.99 | 1.311 | 10.11 | 9, 9 | 31 |
+| 32 | 129.5, 129.3 | 117.8, 117.7 | 137.3, 137.1 | 6.44, 6.44 | -7.2%, -1.3% | 0.85, 1.00 | 2.545 | 14.05 | 6, 6 | 16 |
+| 64 | 209.2, 211.7 | 197.8, 200.1 | 223.1, 225.8 | 12.56, 12.56 | -4.4%, +0.4% | 0.93, 1.02 | 5.014 | 24.81 | 3, 3 | 8 |
+
+- `full-294` completed 200 frames in both repeats; its fit over frames 5-200 has a slope of 2.475 and 2.499 ms per frame, an intercept of 55.3 and 46.0 ms, and R^2 0.965 and 0.969.
+  It stays below 900 ms at frame 200 in both repeats, so the largest cache length for the plan's step 7 is ">= 200 (bound)", not an optimum.
+  Its reserve reached 49.85 GB in both repeats.
+- Every window's c(W) equals (1 + W)(76,873,728 + 262,144) B to the byte, so a cached frame at 518x294 holds 76.9 MB plus 0.26 MB for the camera head.
+  The resident set after warm-up is 6.859 GB; the largest transient is 0.629 GB at W = 4, 9 and 16, 0.696 GB at 32 and 1.111 GB at 64.
+- The reserve, identical in both repeats, is 1.03x (W = 4) to 1.91x (W = 64) the allocated bytes N_m counts (the resident set plus c(W) plus the largest transient: 7.87 to 12.98 GB).
+- The trim grows with W: 1.3-1.6% of t(W) at W = 4, 2.7-2.8% at 9, 3.8-3.9% at 16, 5.0% at 32 and 5.9-6.0% at 64.
+  Wall minus t(W), which holds the upload, normalisation, trim and download, is 2.4-2.5 ms at W = 4 and 14.0-14.1 ms at W = 64.
+- P5's fit of the mean t(W) over the two repeats against W + 2: a = 49.8 ms, b = 2.40 ms per frame, R^2 0.989.
+  Fitted to each repeat alone: r1 a = 52.8 ms, b = 2.32, R^2 0.979, with the CPU-loaded `w4-294_r1`; r2 a = 46.9 ms, b = 2.47, R^2 0.995.
+- How much a window moves the outputs, against `full-294` on frames 41-200 (identical in both repeats; every 8th pixel; translation in the pose encoding's units; not quality):
+
+| W | Point map relative difference, median | Translation gap, median | Translation gap, max |
+|---|---|---|---|
+| 4 | 0.210 | 0.320 | 0.962 |
+| 9 | 0.238 | 0.181 | 0.843 |
+| 16 | 0.247 | 0.223 | 0.723 |
+| 32 | 0.230 | 0.184 | 0.400 |
+| 64 | 0.112 | 0.056 | 0.177 |
+
+**Null.**
+- Reproduction: v2's table 7, the same protocol on another GPU; table 8 is reported only.
+- The authors' numbers are the null for the reproduction only, never for our serving numbers.
+- The windows: `full-294`, which differs from each window arm in the trimming alone; frames 1 to W + 1 give the A/A floor.
+
+**Against the registered gate (R1-R3 on `full-392`, each in every repeat).**
+- R1, memory slope in 0.09-0.14 GB per frame: **holds** (0.1124 in all 5 repeats; table 7 0.115, the cache alone 0.1026).
+- R2, fitted model time at frames 1, 10 and 40 within 157.5, 300 and 540 ms: **holds** (52.0-73.4, 91.3-106.3 and 215.7-224.5 ms over the 5 repeats).
+  Flag: r5's fit at frame 10 is 0.761x table 7, below 0.8x, which the registration marks "protocol may differ" and asks this entry to explain.
+  A missing component is ruled out: `step()` in the authors' mode is bitwise equal to `inference()` with all three heads, and global attention ran on the bf16 flash kernel.
+  That supports timing the same components as the authors' code; it does not explain the time gap.
+  A small part of the gap is table 7's own shape, which the plan had already marked as suspect: it rises 32 ms from frame 5 to frame 10 and then 32 ms every 10 frames, so a least-squares line through its own frames 5-40, fitted as R2 fits ours, gives 113.4 ms at frame 10, 0.945x its 120.
+  That step accounts for 6.6 ms of r5's 28.7 ms shortfall, about 5.5 of its 23.9 percentage points.
+  Against table 7's own line, our frame-10 fits are still 0.81-0.94x (r5 0.805x), and our fits are steeper, 3.65-4.37 ms per frame against the line's 3.51.
+  The gap is not confined to frame 10: r5's fit is also 0.83x table 7 at frame 1, and the raw per-frame times are 1.19-1.39x table 7 at frame 1 but 0.76-0.91x at frame 10 and 0.86-0.93x at frame 20, so our curve over frames 1-40 has another shape than table 7's.
+  The rest of the gap was not explained; why table 7 steps at frame 10 and why our curve differs were not tested.
+- R3 on frames 5-191 (both repeats ran out of memory at frame 192, which the registration counts as no bug), R^2 >= 0.95, slope <= 9.8 ms per frame, t(40)/t(1) in 2.3-5.1: **holds** (R^2 0.975-0.977, slope 3.90-3.92, ratio 3.34-3.53; table 7's 3.9 ms and 3.43).
+- All three hold, so the released code reproduces table 7 under this protocol, and step 1 ran.
+  By the registration, later registrations may quote t(W) and c(W), and the plan's step 6 (StreamVGGT in the server) may be registered.
+
+**Against the predictions registered in the runner header.**
+- P1, R1 holds; per frame the cache grows by exactly 102.3 MB + 0.26 MB (392) and 76.9 MB + 0.26 MB (294); the peak at frame 40 is the resident set (about 6.8 GB) plus 4.5-5.5 GB: **holds** (102,334,464 + 262,144 B; 76,873,728 + 262,144 B; 6.86 + 5.22 GB).
+- P2, R2 and R3 hold, at 0.85-2.1x table 7: **refuted in part, on the fast side**.
+  R2 and R3 hold, and R3's slope is 1.00-1.01x table 7's and its t(40)/t(1) 0.97-1.03x.
+  But R2's fits are 0.76-1.17x, with frame 10 below 0.85x in 3 of 5 repeats (0.76, 0.81, 0.83) and frame 1 below it in r5 (0.83).
+- P3, `w50-392` takes 0.85-2.1x 220 ms at frame 200, with a peak of the resident set plus 5.5-6.5 GB: the time **holds** (1.169-1.171x); the peak is **refuted** (plus 7.44 GB in both repeats).
+  R1's slope is about 0.01 GB per frame above the cache's own 0.1026, and the 392 arms keep every frame's outputs on the GPU, as `inference()` does; that is a likely source of the difference, not separated.
+- P4, every window arm within 10% of `full-294`'s fit at frame W + 2: **refuted** (6 of 10 runs within; outside, W = 4 at +13.4% and +11.0%, W = 9 r1 at -13.4%, W = 16 r1 at -12.0%; none beyond 25%).
+  The r1 misses below the line come with their reference: `full-294_r1`'s fit sits about 9 ms above r2's at its intercept (55.3 against 46.0 ms), while the window arms' t(W) agree across repeats within 2.6 ms for W >= 9.
+  W = 4 lies above the line in both repeats, the quiet r2 included; why was not tested.
+  The registration does not fit together here: P4's risk note expects a miss beyond 25% to reveal the trim's copy cost, but t(W) is model time, which excludes the trimming by the header's own reading, so P4 cannot see that cost.
+  The trim is therefore reported on its own: 1.06 ms at W = 4 to 12.56 ms at W = 64, 1.3-6.0% of t(W).
+  Whether that calls for the audit's ring buffer (approach B) is for the user to decide; neither P4's ratio nor the trim's share comes near 25%.
+- P5, t(W) = a + b (W + 2) with a in 50-130 ms and b in 2-6 ms per frame, and c(W) = (1 + W)(73.3 MiB + 256 KiB): **refuted on a** (the fit of the two repeats' mean t(W): a = 49.8 ms, 0.2 ms below 50; b = 2.40 holds; R^2 0.989).
+  By repeat the miss is larger: the quiet r2 gives a = 46.9 ms, 3.1 ms below, with b = 2.47; r1 gives a = 52.8 ms, inside, with b = 2.32, but it includes the CPU-loaded `w4-294_r1`.
+  So a holds only in the repeat with the CPU-loaded run, and the mean's 0.2 ms understates the miss.
+  c(W) **holds** to the byte at every W.
+- P6, no W with N_m < N_c: **holds** (N_c 3-12, N_m 8-108; N_m exceeds N_c at every W).
+  N_c uses G16's 0.89, calibrated on the server's back-to-back rate before G36's slowdown, and nothing here converts point clouds or streams, so it ranks the windows and is not a capacity.
+  N_m counts allocated bytes, so it is an upper bound too: in these runs the reserve was 1.03-1.91x the allocated bytes, and the untrimmed `full-392` ran out of memory at 31 GB allocated, so N_m may overstate how many users fit; the plan's step 6 measures it in the server.
+
+**Cost.**
+About 20 minutes of GPU (the 21 timed runs about 18 minutes, the calibration 27 s, the bug checks about 1 minute) in 57 minutes of wall clock, of which 10 minutes were the registered quiet wait and 15 minutes a wait for another project's CPU load; the lab's own GPU, no charge.
+
+**What it does not show.**
+- Quality: the output differences above say how far a window moves the outputs, not whether they get worse; quality is the plan's step 7, whose long-sequence data still needs approval.
+- Serving capacity: everything is B = 1, one process and at most 200 frames, with no point-cloud conversion or streaming.
+- Which components table 7 times: at frame 40 our whole step is 0.98-1.08x table 7 and the aggregator alone 0.88-0.97x; both meet the one-sided bound, and this run cannot tell which the authors timed.
+- Why our fits at frame 10 run 0.81-0.94x even of table 7's own line, with steeper slopes, and why table 7 steps at frame 10.
+- Why the untrimmed runs' reserve reached about 50 GB with 31 GB allocated, and whether an allocator setting would let `full-392` reach frame 200.
+- Why `w4-294` sits 11-13% above `full-294`'s line in both repeats, and why `full-294_r1` started slow.
+- How much CPU load slowed `w4-294_r1` beyond the 79.6 against 67.7 ms seen; it was kept as registered, and every number that uses it (P4 at W = 4, P5's fit for r1 and for the mean, N_c at W = 4) carries it.
+
+**What survives.**
+- The released StreamVGGT at 05682bc reproduces v2 table 7's memory slope, its time slope and its level at frame 40 on this GPU under the registered protocol (n = 5 at 40 frames, n = 2 at 200).
+- At 518x294 the serving costs may be quoted by later registrations, with the machine caveat: one frame takes a + b (W + 2) ms of model time, with a = 46.9 ms and b = 2.47 in the quiet repeat (52.8 and 2.32 in the repeat with the CPU-loaded run), plus a trim of 1-13 ms, and each user holds (1 + W) x 77.1 MB of cache, in allocated bytes; the allocator reserved more (P6).
+- Trimming to frame 0 plus the latest W frames is correct (7 of 7 trims in the bug check at both resolutions, with the dropped-slot control failing each time) and keeps the cache constant once the window is full.
+- In the authors' setting at 518x392 (every frame's outputs kept on the GPU, the default allocator), the untrimmed run does not reach frame 200 on this card: both repeats ran out of memory at frame 192 with 31 GB allocated and 50 GB reserved.
+  Whether the cache alone would last 200 frames was not tested.
+
+**What it overturns.**
+- Nothing in this log: it is the first measurement of StreamVGGT here.
+- Outside the log, the near-constant time of v1's figure 2 and v2's table 14, already withdrawn by the authors in issue #21, finds no support either (3.9 ms per cached frame).
+- The plan's estimate that the untrimmed 518x392 run fits on the card to frame 200: its allocated memory came close (30.96 GB at frame 191, about 32 GB at frame 200 by extrapolation, against about 31 GB at frame 200), but the run ran out of memory at frame 192.
+- That estimate and its own predictions P2 (in part), P3's peak, P4 and P5's a enter the refuted-claims index.
+
+---
+
+## G38 - CUT3R/TTT3R step 0 stopped at its bug checks with no timed run and no gate measured: at 512x384 the SDPA attention path's camera translation differs from the authors' path by up to 0.0092 over 12 frames, 2.2x the registered tolerance of 0.0042, while our step function matches the authors' code bitwise under both update rules at both resolutions
+
+**Question.**
+With the authors' CUT3R weights under TTT3R's code and both state update rules (`cut3r`, `ttt3r`), how long does one frame take on the RTX 6000 Ada, how much memory does it hold, and does the time stay flat as the sequence grows?
+Does CUT3R's own attention path (SDPA, `return_attn=False`) at 512x384 reproduce the three published speeds, what does TTT3R's path (`return_attn=True`) add, and do the two rules run equally fast?
+Registration two of plan `misty-painting-summit`, approved in plan mode on 2026-12-11.
+
+**Setup.**
+- Lane: exploratory (the learning lane).
+  The registration and its operational readings are in the runner header, committed before any number (902c9a1); the shared hygiene fix 1bd07e0 landed before any GPU run.
+- Borrowed, with the three published speeds the reproduction compares against, each from another GPU:
+  - StreamVGGT v2 (arXiv 2507.11539v2) table 7's CUT3R row: A800, 512x384, 99-102 ms per frame, 101 ms the primary reference, because it times the last frame at our resolution; table 8's 102.5 ms at frame 200 supports it;
+  - CUT3R (CVPR 2025, arXiv 2501.12387) table 4: 512x384, 17.00 FPS, about 59 ms per frame, GPU not stated;
+  - TTT3R (ICLR 2026, arXiv 2509.26645): 20 FPS, 50 ms per frame, frame by frame on an unnamed 48 GB GPU, "the same as CUT3R".
+  - The three disagree among themselves: 101 ms is 1.71x the 59 ms and 2.02x the 50 ms, and 59 ms is 1.18x the 50 ms.
+    CUT3R's table 2 (512x144, A100, 16.58 FPS) times a whole-sequence batch protocol and is listed only.
+  - Code: Inception3D/TTT3R @ edd6d8c; weights `cut3r_512_dpt_4_64.pth`, converted once offline into a plain state_dict (sha256 59dc706b05fc) and loaded with `weights_only=True`.
+- Data: G37's 200-frame KITTI-360 sequence at 512x384 (the authors') and 512x288 (ours), with no reset.
+- Arms, as registered, all B = 1, fp32 with autocast off, TF32 on as the authors' import sets it, our `step()` (`bench/cut3r_step.py`), outputs kept on the GPU:
+  - step 0, interleaved, 2 repeats: `cut3r-384-sdpa` (rule `cut3r`, `return_attn=False`: CUT3R's own SDPA path), `cut3r-384` (rule `cut3r`, `return_attn=True`: TTT3R's explicit-matmul path, its default) and `ttt3r-384` (rule `ttt3r`, `return_attn=True`);
+  - step 1, only if R1-R4 all hold: `cut3r-288`, `ttt3r-288` and `cut3r-288-sdpa`.
+- The gates, each in every repeat, and the path each reads:
+  - R1, `cut3r-384-sdpa` (SDPA): median model time of frames 10-200 at most 2.5 x 101 = 252.5 ms, applied exactly (the plan rounds it to 253); the ratios to 59 and 50 ms reported;
+  - R2, `cut3r-384-sdpa` (SDPA): time flatness, the median of frames 190-200 over that of frames 10-20, in 0.95-1.10;
+  - R3, `ttt3r-384` over `cut3r-384` (both `return_attn=True`): median time ratio at most 1.15;
+  - R4, `cut3r-384` (`return_attn=True`): median model time of frames 10-200 at most 2.5 x 50 = 125 ms.
+- Bug checks, where any failure exits 3 with no numbers, all at both resolutions on the same 12 frames:
+  - curope bound with no fallback warning; the converted weights loaded strictly, with no missing and no unexpected keys;
+  - `step()` against the authors' `inference_recurrent_lighter` under both rules, max relative difference at most 1e-5; positive controls, the two rules from frame 3 at least 1e-3 apart and a one-frame shift at least 1e-2;
+  - the SDPA path against the authors' `cut3r` path, within its own tolerance because the kernels differ: point map relative difference median at most 1e-3 and 99th percentile at most 1e-2, camera translation within 1e-3 of the trajectory's extent, rotation within 0.1 degree;
+  - no NaN, conf at least 1.
+- Bug checks on every timed run, as registered: no NaN, conf at least 1, each user's state exactly 3,932,160 B, peak flatness at most 1.05, and a peak of at most 8 GB at 512x384.
+- Operational readings, fixed in the header before any number: the SDPA relative difference is per pixel, |a - b| / |b| of the 3-vectors; the extent is the diagonal of the reference translations' bounding box; the rotation gap is the geodesic angle; R3 pairs repeats by number; "8 GB" is 8e9 bytes.
+- The machine: G36 (PR #34) found it about 14% slower back to back than at G16 under driver 595.112.07, with a code change ruled out and the driver not separated from other host changes.
+  The calibration against G36's `depthbf16` mean (13.56 updates/s, within 5%) is the standard for G37 and G38, and any absolute time here would not be comparable to entries before G36 without that caveat.
+- Calibration:
+  - The first attempt (11:35:31Z) had another project's process on the GPU and was redone, as registered, at 11:39:35Z, by which time the 1-minute load had risen from 1.2 to about 7.
+    It gave 12.81 updates/s, -5.5% from G36, outside 5%, so the runner did not start (exit 1, 11:40:07Z).
+  - The registration (S5) says only that a calibration more than 5% off does not start the run; it neither allows nor forbids a second one.
+    Following G21, whose second attempt ran after the host had quieted and G16's step 0 had come back within 5%, the operator ran the same command once more at 11:41:40Z, having decided beforehand to allow one retry only.
+    After another 10-minute quiet wait (11:41:48-11:51:38Z, load 0.9-7.0), it gave 13.03 updates/s, -3.9%, inside 5%.
+    The host had not quieted at once: the load peaked at 6.99 at 11:42:48Z, the level of the failed attempt, and stayed at 0.9-1.4 only from 11:46:08Z to the end of the wait; every sample stayed below 8, so the registered quiet rule held.
+    Both values are in `checks/calibration.json`.
+    This choice was made after seeing a number, so it is named here: had the retry failed as well, G38 would not have started.
+    G38's only result, the SDPA bug check, compares two paths' outputs on the same frames and does not depend on the calibration's speed, so the retry does not change it.
+    Whether a calibration may be retried when G38 is rerun under a new number is for the user to decide in plan mode; the three calibrations on one day span nearly the whole ±5% band (below).
+  - With G37's 14.13 (+4.2%) at 10:32Z, three calibrations on one day span 12.81-14.13 updates/s (n = 3), 9.7 percentage points, nearly the width of the ±5% band.
+  - The idle SM clock was 210 MHz at both attempts (default clocks); no MPS daemon.
+- Run 2026-12-11 11:22:04-11:54:30Z at 100b768, not dirty; image `recon:05682bc-edd6d8c`, sha256:adddf97cd384; driver 595.112.07; TTT3R edd6d8c.
+  The first start, at 11:22:04Z, was stopped by the operator at 11:22:22Z before any GPU work and restarted with the same command, to record its exit code.
+- Contamination: only the first calibration attempt, kept in `_redo`; no timed run exists to be contaminated.
+
+**Command.**
+```
+bash experiments/stateful-recon/run_G38_cut3r-step0.sh           # resumable; here it stopped with exit 3, a failed bug check
+bash experiments/stateful-recon/run_G38_cut3r-step0.sh metrics   # re-derives outputs/stateful-recon/G38/metrics.json: R1-R4 missing, step 0 not reproduced
+python3 -m json.tool outputs/stateful-recon/G38/checks/equivalence.json   # every bug-check number below
+python3 -m json.tool outputs/stateful-recon/G38/checks/calibration.json   # both calibrations
+```
+
+**Result.**
+`metrics.json` holds no timed number: R1-R4 are missing and step 0 is not reproduced, because the bug checks failed before any timed run.
+
+Bug checks (12 frames; `checks/equivalence.json`, `checks/curope.json`, `checks/load_gpu.json`):
+
+| Check | 512x384 | 512x288 | Bound | Verdict |
+|---|---|---|---|---|
+| `step()` against `inference_recurrent_lighter`, rule `cut3r`, max relative difference | 0, bitwise | 0, bitwise | <= 1e-5 | pass |
+| The same, rule `ttt3r` | 0, bitwise | 0, bitwise | <= 1e-5 | pass |
+| Positive control, `cut3r` against `ttt3r` from frame 3 | 0.027-0.323 | 0.055-0.277 | >= 1e-3 | pass |
+| Positive control, one-frame shift | 0.154-0.852 | 0.151-0.851 | >= 1e-2 | pass |
+| SDPA path, point map relative difference, median | 1.91e-4 | 1.88e-4 | <= 1e-3 | pass |
+| SDPA path, point map relative difference, 99th percentile | 3.82e-3 | 3.17e-3 | <= 1e-2 | pass |
+| SDPA path, camera translation gap, max | **0.00921**, bound 0.00420 (extent 4.198) | 0.00258, bound 0.00374 (extent 3.736) | <= 1e-3 x extent | **fail** at 512x384 |
+| SDPA path, rotation gap, max | 0.075 degree | 0.057 degree | <= 0.1 degree | pass |
+| No NaN; smallest conf | yes; 1.0 | yes; 1.0 | conf >= 1 | pass |
+
+- curope: RoPE2D is bound to the compiled `.so`, and nothing was printed on import.
+  The strict load on the GPU found 1,248 tensors with no missing and no unexpected keys.
+- The one failure: at 512x384 the SDPA path's largest camera translation gap over the 12 frames is 2.2x its tolerance.
+  The other three SDPA statistics at 512x384, and all four at 512x288, are inside.
+- The bug checks registered for every timed run (the state's 3,932,160 B, peak flatness, the 8 GB peak) read timed runs; none ran, so these checks were not run.
+- After the stop, by reading the code rather than by a new run: the comparison (`path_difference` in `bench/cut3r_step.py`) computes what the header registers, with the translation bound at 1e-3 of the reference translations' bounding-box diagonal.
+  `step()` takes its rule from its argument, not from `model.config`, so the SDPA arm ran the `cut3r` rule against the authors' `cut3r` path.
+- Before the run, a CPU run of the check on 4 frames, with curope's kernel transcribed into PyTorch, had the SDPA path within its tolerance (runner header); it covered no CUDA kernel and a third of the frames.
+
+**Null.**
+- Reproduction: table 7's CUT3R row (101 ms) first, with CUT3R's table 4 (59 ms) and TTT3R's 50 ms beside it; the same protocol on other GPUs.
+- The authors' numbers are the null for the reproduction only, never for our serving numbers.
+- The SDPA path: the authors' explicit-matmul `cut3r` path on the same frames.
+
+**Against the registered gates.**
+
+| Gate | Path | Threshold | Per repeat | Verdict |
+|---|---|---|---|---|
+| R1 | `cut3r-384-sdpa`, SDPA | median of frames 10-200 <= 252.5 ms | none | not measured |
+| R2 | `cut3r-384-sdpa`, SDPA | flatness in 0.95-1.10 | none | not measured |
+| R3 | `ttt3r-384` over `cut3r-384`, both `return_attn=True` | <= 1.15 | none | not measured |
+| R4 | `cut3r-384`, `return_attn=True` | median of frames 10-200 <= 125 ms | none | not measured |
+
+- R3 and R4 do not read the SDPA path, but the bug checks gate every timed run together, as registered, so none ran.
+- The reproduction is therefore neither established nor refuted.
+- What the registration says follows: a failed bug check gives no numbers, and with step 0 not reproduced CUT3R stays out of the server while the user decides the next step in plan mode.
+  The options for that decision: change the tolerance or the registration; first find the cause (the translation gap frame by frame, which SDPA kernel is selected, what turning TF32 off does); or record the SDPA path's divergence as a result.
+  A rerun after a fix is a new entry under a new number, with the same thresholds.
+
+**Against the predictions registered in the runner header.**
+- P1-P6 are not tested: each reads timed runs, and none ran.
+- P5's equivalence is read over the 200 frames of each `cut3r-288-sdpa` and `cut3r-288` repeat pair; the 12-frame bug check at 512x288 is inside the tolerance, which is not that reading.
+
+**Cost.**
+About 2.8 minutes of GPU (three calibration runs of 46, 32 and 32 s, and the bug checks about 1 minute, 11:53:32-11:54:29Z, counted as G37 counts its own) in 32 minutes of wall clock, most of it two 10-minute quiet waits and about 3 minutes waiting for another project's GPU process; the lab's own GPU, no charge.
+
+**What it does not show.**
+- Any speed or memory of CUT3R or TTT3R on this GPU: nothing was timed, so the three published speeds are neither reproduced nor contradicted.
+- Whether the SDPA divergence is a property of the kernels (fp32 with TF32, through a recurrent state that carries each frame's difference forward), a tolerance too tight for 512x384, or a bug in our check.
+  The reading above found no bug, but the gap frame by frame (only its maximum was recorded), the kernel selected and the effect of TF32 were not measured.
+- Whether the gap grows with the number of frames, or reaches 512x288 over a longer sequence.
+
+**What survives.**
+- `step()` reproduces the authors' `inference_recurrent_lighter` frame by frame, bitwise, under both rules at both resolutions, and both positive controls clear their bounds by more than a factor of 10.
+- The converted weights load strictly, and curope runs its CUDA kernel.
+- The plan's step 6 needs exactly these, but by the registration no G38 number may be quoted until R1-R4 hold.
+- The SDPA path agrees with the authors' path on the point map (median 1.9e-4, 99th percentile 3.2e-3 to 3.8e-3) and on rotation (at most 0.075 degree); only the camera translation at 512x384 falls outside.
+
+**What it overturns.**
+Nothing: no claim in this log concerns CUT3R or TTT3R, and G38 produced no timed number, so it adds no row to the refuted-claims index.
+
+---
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
@@ -2339,3 +2869,17 @@ Nothing. It extends G28: the CPU part G28 measured is now optional.
 | Running the JPEG decode on its own thread keeps back-to-back StreamSplat at 0.97-1.02x pre-decoded frames (G30 P1) | G30 | 0.969x; with `--period 0` every release is at go, so the thread decodes ahead, yet its CPU time still slows the loop. |
 | Decoding each keyframe in the GPU loop on the CPU keeps the worst p95 within 0.05 s of pre-decoded frames (G30 P4, reported) | G30 | 0.11-0.76 s against 0.07 at 11-13 users: the inline decode's p99 is 31 ms; on a thread the tail matches. |
 | Capping the heavy user's process at 35% of the SMs costs 5-25% of the updates served with round-robin, and leaves the heavy user 2-5 updates/s against 4.5-5.5 (G31 P4) | G31 | 4.3% (15.1 against 15.8 /s); the heavy user got 5.1 /s under the cap and 5.8 under round-robin, all just outside in the cap's favour. |
+| Under 15% overload, weights keep 6 premium users at weight 4 within the SLO at worst p95 0.16-0.24 s while 12 best-effort users absorb the overload (G32 title, P4) | G35 | The short tail came from ordering equal passes by rank with the premium users at ranks 0-5: simulated 0.219 s, against 0.807-0.824 s at ranks 12-17 or with ties by release; GPU re-run pending. |
+| Elastic upgrades take the latency headroom, one saturated `elastic` run of two fails (1.000 s), so G27 P2 is refuted; and P4's `elastic` worst p95 0.48-1.00 s (G27) | G35 | Withdrawn until re-run: the `elastic` arm without `--phase` served releases back-filled from before a configuration change; admissions, qualities and the `floor` arm's latencies stand. |
+| Without phase, elastic upgrades miss the SLO in 3 of 4 runs (`elastic` worst p95 0.918-1.062 s), and G29 P4's jitter `elastic` range is refuted at 1.059-1.062 s (G29) | G35 | Withdrawn until re-run, as for G27; replayed under the rule now, jitter `elastic` passes at 0.343 s. The other three arms' latencies stand. |
+| With upgrades the light-load GPU is 25 points busier than at the floors (90.0 against 64.7%, busy share 0.91), and the `elastic` arms serve 3,556-3,558 and 2,935-2,937 updates, 2,915-2,917 with jitter (G27 P5, G29) | G35 | Withdrawn until re-run: the GPU time and the counts include back-filled releases, 1.0-3.4% of the updates in the replay. |
+| Phase costs the elastic arms about 1% of their updates (2,891-2,902 against 2,915-2,935), the releases skipped when a re-placed user's next release moves later (G29) | G35 | The unphased counts include back-filled releases; replayed under the rule now, phase serves 0.4-2.4% more. |
+| Every phase run meets the SLO, 8 of 8 (G29 P2) | G35 | Holds on p95, exit code and OOM only: no run checked that every release before its leave was served, and the replay leaves 1-2 releases at a leave in each jitter phase arm. |
+| G27's elastic arms reconfigure users 133 times light and 148 saturated (G27) | G35 | Counts changes undone at the same instant, when a leave and a join coincide; 57 and 86 in the replay under the rule now. |
+| Suspending a session lowers the allocator's allocated memory by its features' 24.3 ± 1 MiB (G39 P1) | G39 | 24.6-28.1 MiB, outside in 7 of 10: other users' updates move the allocator between the readings. The suspend reply (≤ 47 ms) and the resume (next result ≤ 0.93 s) hold. |
+| Preempting the batch job keeps users' p95 within 25% of no batch job and their first result within 1-3 s (G39 P4) | G39 | p95 109.4 ms against 59.7 ms (1.83 x), first result 3.14 s median, up to 4.12 s; p50 57.3 against 54.9 ms. |
+| StreamVGGT's released code runs at 0.85-2.1x v2's table 7 on the RTX 6000 Ada, with R2 and R3 holding (G37 P2) | G37 | R2 and R3 hold, but R2's fit at frame 10 is 0.76-0.89x table 7 in the 5 repeats (below 0.85 in 3) and at frame 1 0.83x in r5: faster than predicted; frame 40 is 1.00-1.04x. Table 7's own step from frame 5 to 10 explains a small part (its 5-40 line is 0.945x at frame 10); against that line our frame 10 is still 0.81-0.94x, and the rest was not explained. |
+| `w50-392`'s peak at frame 200 is the resident set plus 5.5-6.5 GB (G37 P3) | G37 | Plus 7.44 GB in both repeats; its time held (1.17x table 8's 220 ms). The 392 arms keep every frame's outputs on the GPU, a likely source, not separated. |
+| A trimmed StreamVGGT cache, once full, runs within 10% of the untrimmed fit at frame W + 2 (G37 P4) | G37 | 6 of 10 runs within; W = 4 at +13.4% and +11.0%, W = 9 r1 at -13.4%, W = 16 r1 at -12.0%; none beyond 25%. t(W) excludes the trim by definition; the trim costs 1.06-12.56 ms, 1.3-6.0% of t(W). |
+| At 518x294, t(W) = a + b (W + 2) with a in 50-130 ms (G37 P5) | G37 | a = 49.8 ms from the two repeats' mean, 0.2 ms below; by repeat 46.9 ms in the quiet r2 (3.1 ms below) and 52.8 ms in r1, which includes the CPU-loaded `w4-294_r1`. b = 2.32-2.47 ms per frame and c(W), to the byte, held. |
+| The untrimmed StreamVGGT run at 518x392, the authors' setting, reaches frame 200 at about 31 GB allocated, within the 48 GB card (plan `misty-painting-summit`, memory bound) | G37 | Both repeats ran out of memory at frame 192: 30.96 GB allocated at frame 191 (about 32 GB at frame 200 by extrapolation) and 50.17 GB reserved; why the reserve grew that far was not tested. |
