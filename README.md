@@ -99,7 +99,7 @@ ssh -N -L 8765:127.0.0.1:8765 -L 8766:127.0.0.1:8766 -L 8767:127.0.0.1:8767 <ser
 ```
 
 Each laptop then opens http://localhost:8765/, whose banner links the user page of each model: `user.html?server=ws://localhost:8765`, `8766` and `8767`.
-Only the StreamSplat server needs `--static`, because the pages reach the other two through `?server=`; `monitor.html?server=ws://localhost:8766` watches another server.
+Only the StreamSplat server needs `--static`, because the pages reach the other two through `?server=`; `monitor.html?server=ws://localhost:8766` watches another server, since `bench/live.sh` lets the pages from 8765 into the other two servers' `/control`.
 The new links need a fresh viewer build (`cd viewer && npm run build`).
 
 - StreamVGGT and CUT3R are point-map models that remember past frames (G37, G38).
