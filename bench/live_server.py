@@ -1016,6 +1016,8 @@ def main():
     args = parser.parse_args()
     if args.allow_weight and args.policy != "wfq":
         parser.error("--allow-weight needs --policy wfq")
+    if args.window < 1:
+        parser.error("--window must be at least 1")
     server = Server(args)
     asyncio.run(server.main())
 
