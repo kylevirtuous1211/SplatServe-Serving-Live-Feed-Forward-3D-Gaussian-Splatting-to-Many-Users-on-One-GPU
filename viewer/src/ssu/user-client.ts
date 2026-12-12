@@ -256,6 +256,8 @@ window.addEventListener('message', (e: MessageEvent) => {
     if (m?.type === 'ssu-ready') {
         viewerReady = true;
         if (waiting) { const b = waiting; waiting = null; toViewer(b); }
+    } else if (m?.type === 'ssu-error') {   // the viewer could not start (no WebGPU, a limit the GPU lacks, ...)
+        viewer.parentElement!.dataset.msg = `這個瀏覽器畫不出 3D：${m.message}`;
     } else if (m?.type === 'ssu-shown') {
         viewer.classList.add('ready');
         if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ event: 'shown', keyframe: m.keyframe }));

@@ -35,4 +35,6 @@ async function start(): Promise<void> {
 start().catch((cause: unknown) => {
     const message = cause instanceof Error ? cause.message : String(cause);
     error(message);
+    // inside the user page: say why, instead of leaving it on 載入中
+    if (window.parent !== window) window.parent.postMessage({ type: 'ssu-error', message }, window.location.origin);
 });
