@@ -55,6 +55,8 @@ SplatVisor: each user's session is managed like a small virtual machine of the G
   preemption      --preempt <pidfile>: a best-effort GPU tenant (bench/batch_job.py, in this container's PID
                   namespace) gets the GPU only while this server hibernates; waking checkpoints it off the GPU
                   first, hibernating restores it after. The tenant's code knows nothing of it (spot VMs).
+                  --batch-poll s: how often an awake server asks cuda-checkpoint for the tenant's state (0: only
+                  when its PID changes, at hibernate and at wake).
   ws /migrate     server to server: {"event": "offer", ...} answered {"ok", "token"}, then the features in binary
                   chunks and {"event": "end"}, answered {"ok"}. Loopback only, as the server itself.
 
@@ -205,6 +207,7 @@ class Server:
         self.hibernated, self.hibernations, self.last_busy = False, 0, now()  # SplatVisor: the process off the GPU
         self.gpu_lock = None  # asyncio.Lock, made in main(): one hibernate or wake at a time
         self.batch = {"pid": None, "state": None}  # --preempt: the best-effort tenant's PID and CUDA state
+        self.batch_queries, self.batch_polled = 0, 0.0  # cuda-checkpoint runs on the tenant; last --batch-poll
 
     # ---- GPU side ----
     def warm_up(self):
@@ -767,11 +770,13 @@ class Server:
             self.batch = {"pid": None, "state": None}
             return
         try:
+            self.batch_queries += 1
             state = await self.cuda_checkpoint("--get-state", "--pid", str(pid))
             want = "running" if running else "checkpointed"
             ms = None
             if state != want and state in ("running", "checkpointed"):
                 start = now()
+                self.batch_queries += 1
                 await self.cuda_checkpoint("--toggle", "--pid", str(pid))
                 ms, state = (now() - start) * 1000, want
                 print(f"{time.strftime('%H:%M:%S')} batch {pid} {'restored' if running else 'preempted'} ({reason}): "
@@ -819,13 +824,25 @@ class Server:
         print(f"{time.strftime('%H:%M:%S')} woke ({reason}): {ms:.0f} ms", flush=True)
         return {"hibernated": False, "ms": ms}
 
+    def batch_due(self):
+        """--batch-poll s: every s seconds; 0: only when the tenant's PID file names another live process."""
+        if self.args.batch_poll > 0:
+            return now() - self.batch_polled >= self.args.batch_poll
+        try:
+            pid = int(Path(self.args.preempt).read_text())
+            os.kill(pid, 0)
+        except (OSError, ValueError):
+            pid = None
+        return pid != self.batch["pid"]
+
     async def auto_hibernate(self):
         """--hibernate-after s: hibernates once no session has been running for s seconds; --preempt: keeps the
         best-effort tenant checkpointed while this server is awake (it may start after the server)."""
         while True:
             await asyncio.sleep(0.5)
-            if self.args.preempt and not self.gpu_lock.locked():
+            if self.args.preempt and not self.gpu_lock.locked() and self.batch_due():
                 async with self.gpu_lock:
+                    self.batch_polled = now()
                     await self.set_batch(self.hibernated, "server hibernated" if self.hibernated else "server awake")
             if self.args.hibernate_after <= 0:
                 continue
@@ -853,7 +870,7 @@ class Server:
                 reply["load"], reply["service"] = self.load(), self.service_estimate
                 reply["gpu_allocated"] = self.engine.torch.cuda.memory_allocated()
                 reply["hibernated"], reply["hibernations"] = self.hibernated, self.hibernations
-                reply["batch"] = self.batch
+                reply["batch"], reply["batch_queries"] = self.batch, self.batch_queries
             elif cmd == "hibernate":
                 reply.update(await self.hibernate("operator"))
             elif cmd == "wake":
@@ -984,6 +1001,9 @@ def main():
                         help="SplatVisor: seconds with no running session before the process leaves the GPU (0: never)")
     parser.add_argument("--preempt", help="SplatVisor: PID file of a best-effort GPU tenant (bench/batch.sh) that runs "
                                            "only while this server hibernates")
+    parser.add_argument("--batch-poll", type=float, default=0.5,
+                        help="SplatVisor: seconds between state checks of the --preempt tenant while awake (0: only "
+                             "when its PID changes)")
     parser.add_argument("--cuda-checkpoint", default="cuda-checkpoint", help="NVIDIA's cuda-checkpoint binary")
     parser.add_argument("--snapshots", default="outputs/live/snapshots", help="SplatVisor: where snapshots are saved")
     args = parser.parse_args()

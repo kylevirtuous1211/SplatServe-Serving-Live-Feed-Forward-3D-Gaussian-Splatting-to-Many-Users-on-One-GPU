@@ -11,7 +11,8 @@ Parts (users are probes/live_client.py's headless browsers):
       hibernated server
   b   two servers with 8 users each; 60 s without migration, then one more user moved between them 20 times at
       random points of its period
-  c   --arm C0|C1|C2: 2 cycles of 60 s with 4 users and 60 s without (the runner starts the batch job for C1, C2)
+  c   --arm C0|C1|C2: 2 cycles of 60 s with 4 users and 60 s without (the runner starts the batch job for C1, C2);
+      G40 adds C2P and C2E, both preempted like C2 (run_G40_preempt-polling.sh; metrics in g40.py)
 """
 import argparse, asyncio, json, math, random, statistics, sys, time
 from pathlib import Path
@@ -178,20 +179,22 @@ async def part_c(a):
         progress = Path(a.progress) if a.progress else None
         lines = len(progress.read_text().splitlines()) if progress and progress.exists() else 0
         if a.arm == "C0" or (a.arm == "C1" and lines >= 10) or \
-                (a.arm == "C2" and state["hibernated"] and (state.get("batch") or {}).get("state") == "running"):
+                (a.arm.startswith("C2") and state["hibernated"] and (state.get("batch") or {}).get("state") == "running"):
             break
         await asyncio.sleep(1)
     else:
         raise SystemExit(f"{a.arm}: did not settle")
     await asyncio.sleep(10)
+    queries = [(await control.cmd(cmd="list")).get("batch_queries")]  # G40: cuda-checkpoint runs on the batch job
     for _ in range(2):
         results, joined = {}, time.time()
         await asyncio.gather(*users(a.url, 0, 4, 60, results, frames))
         left = time.time()
         await asyncio.sleep(60)
         cycles.append({"joined": joined, "left": left, "absent_end": time.time(), "results": results})
+        queries.append((await control.cmd(cmd="list")).get("batch_queries"))
     await control.close()
-    save(a.out, "c", arm=a.arm, cycles=cycles, events=control.events)
+    save(a.out, "c", arm=a.arm, cycles=cycles, events=control.events, batch_queries=queries)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -310,10 +313,11 @@ def metrics_c(run):
         first = [r["results"][0]["recv"] - r["t_connect"] for r in records if r["results"]]
         restored = [e["recv"] for e in part["events"] if e.get("event") == "batch" and e.get("state") == "running"
                     and cycle["left"] <= e["recv"] <= cycle["absent_end"]]
-        runnable_from = restored[0] if part["arm"] == "C2" and restored else cycle["left"]
+        runnable_from = restored[0] if part["arm"].startswith("C2") and restored else cycle["left"]
         present_rate, present_lines = batch_rate(progress, admitted, cycle["left"])
         out["cycles"].append({
             "e2e_p50_ms": pct(e2e, .5) * 1000, "e2e_p95_ms": pct(e2e, .95) * 1000, "e2e_n": len(e2e),
+            "e2e_over_80ms": sum(1 for x in e2e if x > 0.080) / len(e2e) if e2e else float("nan"),
             "first_result_s": first, "results": sum(len(r["results"]) for r in records),
             "batch_present_rate": present_rate, "batch_present_lines": present_lines,
             "batch_absent_rate": batch_rate(progress, runnable_from + 1, cycle["absent_end"])[0],
@@ -400,7 +404,7 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--url", default="ws://127.0.0.1:8780")
     parser.add_argument("--peer", default="ws://127.0.0.1:8781")
-    parser.add_argument("--arm", choices=["C0", "C1", "C2"])
+    parser.add_argument("--arm", choices=["C0", "C1", "C2", "C2P", "C2E"])
     parser.add_argument("--progress", help="part c: the batch job's progress file")
     parser.add_argument("--video", default="third_party/data/kitti360/kitti360.mp4")
     a = parser.parse_args()
