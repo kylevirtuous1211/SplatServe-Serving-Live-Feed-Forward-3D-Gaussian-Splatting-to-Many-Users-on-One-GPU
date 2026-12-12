@@ -87,6 +87,32 @@ python probes/live_client.py --users 4 --duration 30                      # head
 - Checked on 2026-12-09 with `probes/live_client.py` against the RTX 6000 Ada: 4 users at 1 Hz got 29 results each, e2e p50 about 53 ms; of 30 users connecting within 6 s, 22 were admitted (worst p95 0.48 s) and 8 refused with 4001.
 - Not a measurement: the numbers above come from one run each; a registered experiment is still to come.
 
+### Choosing a model
+
+Each model runs in its own server process and container on the same GPU, on its own port, and a user picks one by the link they open.
+
+```bash
+bash bench/live.sh --static viewer/dist --no-auto-suspend   # StreamSplat, 127.0.0.1:8765, StreamSplat image
+bash bench/live.sh --model streamvggt --no-auto-suspend     # StreamVGGT, 127.0.0.1:8766, recon image
+bash bench/live.sh --model cut3r --no-auto-suspend          # CUT3R, 127.0.0.1:8767, recon image
+ssh -N -L 8765:127.0.0.1:8765 -L 8766:127.0.0.1:8766 -L 8767:127.0.0.1:8767 <server>   # on each laptop
+```
+
+Each laptop then opens http://localhost:8765/, whose banner links the user page of each model: `user.html?server=ws://localhost:8765`, `8766` and `8767`.
+Only the StreamSplat server needs `--static`, because the pages reach the other two through `?server=`; `monitor.html?server=ws://localhost:8766` watches another server.
+The new links need a fresh viewer build (`cd viewer && npm run build`).
+
+- StreamVGGT and CUT3R are point-map models that remember past frames (G37, G38).
+  Each keyframe is one call of the step function checked bitwise against the authors' code (`bench/streamvggt_step.py`, `bench/cut3r_step.py`).
+  `bench/recon_engines.py` draws the current view's depth as one Gaussian per 2x2 pixels in StreamSplat's update format, so the browser needs no change.
+- StreamVGGT keeps frame 0 and the latest `--window` frames (9 by default) in its caches, and takes its depth from the depth head.
+  CUT3R runs in fp32 with the authors' update rule `cut3r`.
+- Opacity comes from the model's confidence, so regions it is unsure of, often the sky and far buildings, fade into the grey background.
+- Suspend, snapshot and migration work for every model; a server refuses a snapshot or a migrating session from another model.
+- The quality on the user page (`--quality`, 17.7 dB by default) is StreamSplat's; no PSNR was measured for StreamVGGT or CUT3R.
+- Checked on 2026-12-12 (functional, not a measurement): each server alone, and the three together, served 2 headless users for 30 s with `probes/live_client.py` (LIVE_CLIENT_OK, no traceback).
+  `probes/recon_gaussians_check.py` checks the conversion on the CPU in the recon image.
+
 ### SplatVisor: each user's session managed like a virtual machine
 
 The live server keeps one session per user: the feature cache StreamSplat carries from one keyframe to the next (24.3 MiB on the GPU) plus a share of the GPU.
