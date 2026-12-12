@@ -2306,6 +2306,256 @@ Nothing. It extends G28: the CPU part G28 measured is now optional.
 
 ---
 
+## G35 - G32's premium users kept a short tail by winning pass ties on rank, not by their weights: simulated, their worst p95 is 0.219 s only with ties by rank at ranks 0-5, and 0.807-0.824 s otherwise; G27's and G29's `elastic` arms without phase served and timed releases from before the configuration change, 1.0-3.4% of their updates in a replay, and no G27 or G29 run checked the releases still waiting at a leave
+
+**Question.**
+A review of the fixes on `fix/review-findings` found faults in the code that G27, G29 and G32 measured with.
+Which of their claims do the faults touch?
+For G32's premium tier, which a CPU simulation can replay, how short is the premium users' tail once equal passes no longer go to the lower rank?
+For G27 and G29, replayed on a virtual clock as G29's predictions were, how many updates did the back-filled releases make, and is any release left waiting at a leave in the arms whose latencies stand?
+
+**Setup.**
+- Lane: a correction from CPU probes in the StreamSplat image, at this entry's commit; no GPU run and no registration.
+- The faults, each fixed on this branch:
+  - `Stride` (G32, at fa7e306) ordered equal passes by the lower rank, so G32's 6 premium users, ranks 0-5, won every tie with a best-effort user.
+    Since 03599ca the older release wins a tie.
+  - `serve_elastic` without `--phase` (G27 at 78238a1, G29 at 42c7dec): a user whose configuration changed took its next release from its last one with the new period even when that fell before the change, and a user not yet served kept its schedule from its join.
+    Such releases were served and timed from before the decision that created them.
+    Since 23dac71 and 94dcda5 no release after a decision falls before it, the join's own release at the admission excepted.
+  - With and without `--phase`, a release already due at a configuration change and not yet served was replaced without a log line, and a release still waiting at a leave was never logged.
+    Since 83b5683 and 136a295 each is logged as a drop (`at_change`, `at_leave`) and counted per user in the summary (`dropped_at_change`, `dropped_at_leave`); `meets_slo` is unchanged.
+    Since 8e6ad33 a release within 1 ms of its user's leave counts as at the leave, because a release summed onto the leave in epoch seconds can land just short of it.
+  - With and without `--phase`, a leave and a join at the same instant each applied their own plan, so a configuration changed and changed back at that instant was logged as two reconfigurations, and with `--phase` the user was placed again.
+    In G27's scenarios and G29's `aligned` one, user r leaves as user r + 10 (light) or r + 25 (saturated) joins.
+    Since 6b9dd23 only the last plan of one check is applied.
+- Simulation (`probes/stride_check.py`, `tiers`): G32's `tiers` scenario on a batch-1 server with a fixed service of 1/15.7 s.
+  18 users at 1 Hz with phases staggered by rank / 18 s, 60 s, nothing dropped; the 6 users at weight 4 are ranks 0-5 (as G32 ran) or 12-17, the other 12 at weight 1.
+  Equal passes go to the older release (the rule now) or to the lower rank (`Stride.order(released, lambda rank: rank)`, the (pass, rank) order before 03599ca).
+  Metric: the worst per-user p95 latency of the weight-4 users, from release to the end of service, nearest rank, as G32's premium worst p95.
+- `probes/elastic_check.py` at this commit, and the same probe run against 5adf04e's `bench/` (develop before these fixes).
+  Its `no_backfill` asserts that every release served or dropped after a configuration decision is at or after it, the join's own release at the admission excepted.
+  Its backlog runs (updates 8x slower than the cells say, with and without upgrades) replay every release from the logged join and configurations and assert each was served or dropped once.
+  It replays the allocator with the joins and leaves of one instant as one plan, and asserts that 12 users at gap 8 for 3 s, 9 periods each, get 9 updates and no drop.
+- Replay (`probes/elastic_replay.py`): `serve_elastic` on a virtual clock with a fixed 44 ms update, as G29's predictions were made; ViT-S's cells at 40.2 ms with `elastic_check.py`'s qualities, and G27's 48 users and floors.
+  G27's light scenario with `floor` and `elastic`, and its saturated one with G29's four arms, joins aligned or with U(0, 2 s) jitter (seed 0).
+  Run at this commit (the rule now) and on 5adf04e's `bench/` (the old rule, as G27 and G29 measured it).
+  Metrics: updates, reconfigurations, releases dropped at a leave, and the worst per-user p95 latency (nearest rank).
+
+**Command.**
+```
+SS=$(readlink -f third_party/StreamSplat)
+check() {  # check <tree> <probe>: a CPU probe in the StreamSplat image, no GPU
+  docker run --rm --runtime runc --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONPATH="$SS" -w "$1" \
+    -v "$1:$1:ro" -v "$SS:$SS:ro" streamsplat:5d686e9 python "probes/$2"
+}
+check "$PWD" stride_check.py    # the four "worst p95 latency" lines, then STRIDE_OK
+check "$PWD" elastic_check.py   # ELASTIC_OK
+check "$PWD" elastic_replay.py  # the rule now: one line per scenario and arm
+OLD=$(mktemp -d); git archive 5adf04e bench | tar -x -C "$OLD"; mkdir "$OLD/probes"; cp probes/elastic_check.py probes/elastic_replay.py "$OLD/probes/"
+check "$OLD" elastic_check.py   # 5adf04e's server: AssertionError in no_backfill, exit 1
+check "$OLD" elastic_replay.py  # the old rule
+# G32's, G27's and G29's numbers quoted below, only where their runs' outputs/ are, the host that ran them:
+bash experiments/isolation/run_G32_weights.sh metrics
+bash experiments/capacity/run_G27_elastic-quality.sh metrics
+bash experiments/capacity/run_G29_phase.sh metrics
+```
+
+**Result.**
+Both probes pass at this commit (STRIDE_OK, ELASTIC_OK).
+
+| Equal passes go to | weight 4 at ranks 0-5 | weight 4 at ranks 12-17 |
+|---|---|---|
+| the lower rank (before 03599ca) | **0.219** | 0.807 |
+| the older release (now) | 0.824 | 0.807 |
+
+Worst p95 latency of the 6 weight-4 users in seconds, simulated.
+
+- Only the old rule with the premium users at ranks 0-5, G32's layout, gives them a short tail: 0.219 s, between the worst p95 G32 measured in its two runs (0.21 and 0.24 s).
+- Under the same old rule at ranks 12-17, or under the rule now at either place, they reach 0.807-0.824 s, under the 1 s SLO by less than 0.2 s with no variance in service time.
+- The two rules differ only in how equal passes are ordered, so the gap between 0.219 and 0.824 s is that rule alone; which ties decide it is not measured here.
+- The tip's `elastic_check.py` against 5adf04e's server fails in `no_backfill`: an update served after a configuration change has its release before the change.
+  At this commit it passes, with drops logged at changes and at leaves in its backlog runs.
+
+| scenario | arm | old rule | rule now | measured (G27, G29) |
+|---|---|---|---|---|
+| light | `elastic` | 3,558 | 3,464 | 3,556-3,558 |
+| aligned | `elastic` | 2,936 | 2,835 | 2,935-2,937 |
+| aligned | `elastic-phase` | 2,902 | 2,902 | 2,902 |
+| jitter | `floor-phase` | 2,198 | 2,198 (1) | 2,200 |
+| jitter | `elastic` | 2,910 | 2,880 (4) | 2,915-2,917 |
+| jitter | `elastic-phase` | 2,892 | 2,892 (2) | 2,891 |
+
+Updates in the replay of G27 and G29, and in brackets the releases dropped at a leave under the rule now; the other four arms serve the same updates under both rules and drop none.
+
+- The old rule reproduces what G27 and G29 measured: the same admissions (48 / 0, 39 / 9, 38 / 10), G27's reconfigurations exactly (133 light, 148 saturated), and every arm's updates within 0.3%.
+  Its worst p95 is within 0.03 s of the measured one in the `floor` and phase arms, and 0.05-0.15 s under it in the unphased `elastic` arms.
+- Under the rule now the unphased `elastic` arms serve 1.0-3.4% fewer updates (light 3,464 against 3,558, aligned 2,835 against 2,936, jitter 2,880 against 2,910): the back-filled releases.
+  The phase arms' counts do not move, so under the rule now phase serves 0.4-2.4% more updates than no phase (aligned 2,902 against 2,835, jitter 2,892 against 2,880).
+- Reconfigurations under the rule now are 57 light and 86 saturated, against 133 and 148: the rest were changes undone at the same instant.
+  With jitter no leave meets a join, and both rules give 145.
+- Under the rule now 1, 2 and 4 releases are still waiting at a leave in jitter `floor-phase`, `elastic-phase` and `elastic`, and none in the other seven arms; the old rule discarded them without a line.
+- Under the rule now the unphased `elastic` worst p95 falls from 0.864 to 0.792 s aligned and from 0.986 to 0.343 s with jitter; the aligned `elastic-phase` moves from 0.146 to 0.165 s.
+
+**Null.**
+- For the simulation: the old rule with G32's layout, which has to reproduce G32's measured premium tail before the simulation can say anything about the new rule; it does (0.219 s against 0.21 and 0.24 s).
+- For the elastic faults: the same probe on the fixed server, which passes.
+- For the replay: the old rule on 5adf04e's `bench/`, which has to reproduce G27's and G29's admissions, reconfigurations and update counts before the rule now can be compared with it; it does.
+
+**Cost.**
+103 s of wall clock for the five probe runs; no GPU.
+
+**What it overturns.**
+- G32's premium claim, that under 15% overload weights keep 6 premium users at weight 4 within the SLO at worst p95 0.16-0.24 s (title, P4), is not supported: the short tail rests on the rank tie-break.
+  With ties by release the simulation gives 0.807-0.824 s, and whether the GPU, whose service varies, keeps that under 1 s is for the re-run.
+  G32's runner now runs the release rule; its re-run is pending.
+- G32's weighted shares (0.99-1.02 of each user's weighted share in `shares`) are not affected: the tie rule only orders users with equal passes, and the served counts follow the passes.
+- Withdrawn until re-run, because the `elastic` arms without `--phase` served and timed releases back-filled from before the configuration change:
+  - G27: elastic upgrades take the latency headroom with them, and one saturated `elastic` run of two fails (title, What it overturns), with P2's refutation (saturated `elastic` r1 at 1.000 s) and the `elastic` half of P4's (0.48-1.00 s);
+  - G29: without phase, elastic upgrades miss the SLO in 3 of 4 runs (title), with the `elastic` rows' worst p95 (0.918-1.062 s) and P4's jitter `elastic` refutation (1.059-1.062 s).
+  Every other latency, update count and utilisation of those `elastic` arms goes with them, and so does G27 P5 (light `elastic` 25 points of utilisation above `floor`, busy share 0.91), whose GPU time included the back-filled updates.
+  In the replay under the rule now the jitter `elastic` arm passes at 0.343 s, so G29's "random joins do not save the unphased server" may not survive the re-run.
+- G29's "What phase costs", that the elastic arms serve about 1% fewer updates with phase (2,891-2,902 against 2,915-2,935), the releases skipped when a re-placed user's next release moves later, is not supported.
+  The unphased counts include back-filled releases, and under the rule now the replay gives phase 0.4-2.4% more updates.
+  Phase's other cost, the first keyframe's wait (0.36-0.50 s), stands.
+- G27's reconfigurations (133 light, 148 saturated) count changes undone at the same instant; under the rule now the replay gives 57 and 86.
+- Not affected: G27's and G29's admissions and qualities (the allocator's decisions, replayed offline in both), and the latencies and update counts of the `floor`, `floor-phase` and `elastic-phase` arms as measured.
+  Without upgrades no configuration changes, `--phase` places every release after a change at or after it, and a release replaced at a change or left at a leave was not served before the fixes either, so logging it as a drop changes no latency.
+  So G29's latency comparison of `floor` against `floor-phase` stands, as do the phase arms' worst p95 (P3).
+- Not checked in any G27 or G29 run: their pass rule asks for every release before its leave served, but the summary expected no count from an elastic user, so a release left at a leave or replaced at a change failed no run; their passes rest on p95, exit code and OOM only.
+  The replay under the rule now leaves 1 and 2 releases waiting at a leave in jitter `floor-phase` and `elastic-phase`, so G29 P2 (every phase run passes, 8 of 8) holds on p95 only, and the registered rule would fail those runs if the GPU did the same.
+  The `floor` passes of G27 and G29 and the aligned phase passes are unchecked too, though the replay leaves no release at a leave in them.
+  A re-run reports `dropped_at_leave` and `dropped_at_change` per user beside the pass, which `meets_slo` still does not use.
+
+---
+
+## G39 - SplatVisor's mechanisms on the live server: a session suspends in 47 ms and resumes by its next keyframe; the whole process leaves the GPU in 1.0-1.1 s (2,312 MiB to 0) and wakes in 0.63-0.70 s, which delays a joining user's first result by 0.87 s; a session migrates between two servers in 58-128 ms with no keyframe lost; preempting a batch job gives it the GPU only while nobody is served, at its full rate, but a joining user's first result comes after 3.1 s instead of 1.45 s, and the users' p95 is 109 ms (60 ms without a batch job)
+
+**Question.**
+PR #36 gives each user's session a VM's lifecycle on the live server (suspend, migrate) and takes the whole process off the GPU with NVIDIA's cuda-checkpoint (hibernate, preempting a best-effort job).
+What does each cost the users, and what does it return?
+Two levels of reclaiming GPU memory are compared: suspend moves one session's features and knows what they are (application-aware); hibernate moves every allocation of the process without the code knowing (transparent).
+
+**Setup.**
+- Lane: exploratory; registered and approved on 2026-12-11 (plan in the runner's header), run 2026-12-11 18:23-19:25Z (the first and last `smi.txt` samples).
+- Machine: the RTX 6000 Ada on host t-3dgs-01-linux, driver 595.91.07, cuda-checkpoint 595.91.07. The run directories did not record them: they are the host's (`nvidia-smi`, the loaded module and the installed packages are all 595.91.07, and the host has been up since 2026-11-03), and the runner now writes host, driver, commit and start/end UTC into each run's `meta.json`. G36 (#34) measured driver 595.112.07 on another machine.
+- Server: `bench/live.sh` defaults (OptD, ViT-S depth, round-robin, q8, 1 Hz, admission 0.89), a fresh server per run. Users: `probes/live_client.py` headless browsers on loopback.
+- A1: 8 users; one session suspended, resumed 5 s later, 10 times (ranks 0-7 in turn).
+- A2: an idle server hibernated and woken 10 times, 3 s apart; then 20 single-user joins, alternately to an awake and a hibernated server.
+- B: two servers with 8 users each, 60 s without migration, then a 17th user moved between them 20 times. Before each command the driver waits a drawn 2.5-4.5 s (seed 39), so the command falls at random points of its period; with the reply and 1 s for the browser to be admitted, commands were 3.6-5.3 s apart (mean 4.5 s).
+- C: cycles of 60 s with 4 users and 60 s without, 2 cycles per run, 3 runs per arm, arms interleaved. C0: no batch job. C1: `bench/batch.sh` (StreamSplat updates over the capacity clip, as fast as it can) runs throughout, sharing the GPU. C2: the same job with `--hibernate-after 10 --preempt`: it runs only while the server hibernates.
+- Contamination: a run with a GPU process other than its own server(s) and batch job, or a mean CPU busy above 25%, is rerun. Bug checks: live_client's protocol checks, no traceback, and in C2 no batch progress while users are admitted.
+- Deviations from the plan:
+  - The runner's first pass stopped after A1 on a shell error in its log cleanup (`wait` on a killed logger under `set -e`); A1's outputs were complete and its contamination check was run by hand before the runner went on.
+  - C1's first two attempts were flagged contaminated by two runner faults, not by other work: the batch job's PID was not recorded (`docker inspect` finds a container's init, not its child, when the PID namespace is shared; now `docker top`), and PyTorch's default threads made the batch job alone spin about 24% of the 32 cores. The batch job now runs on 2 CPU threads (`torch.set_num_threads(2)`, `OMP_NUM_THREADS=2`); a standalone check, not recorded in the outputs, showed it at the same 23 updates/s. Every clean C1 and C2 run had CPU busy under 25% (each run's `contamination.txt`). Both attempts are kept as `c_C1_1_contaminated_*`; every reported run is clean.
+
+**Command.**
+```
+CUDA_CHECKPOINT=~/tools/cuda-checkpoint/cuda-checkpoint sg docker -c "bash experiments/visor/run_G39_visor-costs.sh"
+bash experiments/visor/run_G39_visor-costs.sh metrics      # outputs/visor/G39/metrics.json from the raw outputs: every number
+                                                            # here but the machine line and the standalone thread check
+```
+
+**Results.**
+
+A. Reclaiming GPU memory at two levels.
+
+| | suspend one session (A1) | hibernate the process (A2) |
+|---|---|---|
+| command to done | 47 ms at most (reply) | 1,008-1,120 ms |
+| back | resume reply, next result within 0.93 s | wake 631-698 ms |
+| GPU memory returned | allocator: 24.6-28.1 MiB per suspend; nvidia-smi: 10-14 MiB (350 MiB at the first, when the cache was emptied) | nvidia-smi: 2,312 MiB to no process |
+| the other users | none was refused or got results out of order (their latency was not compared) | admitted after 0.77 s instead of 0.005 s; first result 2.46 s instead of 1.60 s (medians, 10 joins each) |
+
+B. Live migration under load (20 migrations).
+- 58-128 ms from the command to the features loaded at the destination, 25,512,764 bytes (24.3 MiB) copied each time.
+- No keyframe lost in any migration; the migrated user's results 0.953-1.061 s apart around each migration (the period is 1 s).
+- The other 16 users: e2e p95 95.9 ms without migration, 98.7 ms while migrations ran every 4.5 s on average; p50 54.5 and 55.6 ms.
+
+C. Preempting a best-effort batch job (6 cycles per arm, from 3 runs; median over cycles, then the range over cycles; first results: 24 joins per arm).
+
+| | C0 no batch | C1 sharing | C2 preempted |
+|---|---|---|---|
+| users' e2e p50 | 54.9 ms (53.0-56.2) | 109.8 ms (108.9-111.2) | 57.3 ms (54.7-58.4) |
+| users' e2e p95 | 59.7 ms (58.1-60.3) | 114.5 ms (113.7-116.0) | 109.4 ms (98.9-130.5) |
+| results over 80 ms | 0% | 100% | 7.6-9.7% |
+| connect to first result (median, max) | 1.45, 2.03 s | 1.71, 2.11 s | 3.14, 4.12 s |
+| batch updates/s while users are served | - | 17.9 (17.9-18.7) | 0 (no progress line in any cycle) |
+| batch updates/s while nobody is | - | 22.0 (21.8-22.2) | 22.8 (22.5-22.9) |
+| batch updates per 120 s cycle | - | 2,414 (2,404-2,445) | 1,088 (1,068-1,108) |
+| GPU memory peak | 2,882 MiB | 5,190 MiB | 2,886 MiB |
+
+- In C2 a join waits for the batch job to be checkpointed (1,125-1,217 ms, the server's log) and the server to wake (1.81-2.00 s in all), so its first result comes 1.7 s later than in C0 (medians 3.14 and 1.45 s); the batch job is restored 565-661 ms after the server hibernates.
+- C2's p50 is C0's, but its p95 is close to C1's: 7.6-9.7% of results take over 80 ms, spread over the whole cycle and over all users, not only after the wake (per keyframe, C2's medians are 55-63 ms over keyframes 1-10).
+  Not measured, a suspect: while awake the server runs `cuda-checkpoint --get-state` on the batch job every 0.5 s, a new process that loads the CUDA driver each time.
+
+**Predictions.**
+- P1 refuted in part: the suspend reply is at most 47 ms (≤ 100) and the next result comes within 0.93 s of the resume (≤ 1.2 s), but the allocator's drop is 24.6-28.1 MiB, outside 24.3 ± 1 MiB in 7 of 10 suspends (the other users' updates move the allocator between the two readings).
+- P2 holds: hibernate 1,008-1,120 ms (0.8-2.0 s), wake 631-698 ms (0.5-1.5 s), no process on the GPU while hibernated, the first result 0.87 s later than on an awake server (0.5-1.5 s).
+- P3 holds: 58-128 ms (40-200), 20 of 20 migrations with no keyframe lost and a gap ≤ 1.3 s, the other users' p95 2.8 ms higher (< 50).
+- P4 refuted: C1's p95 is 1.92 x C0's (≥ 1.5, holds) and the batch job, while nobody is served, runs at 1.04 x its C1 rate in C2 (≥ 0.9, holds), but C2's p95 is 1.83 x C0's (within ± 25% predicted) and its first result takes 3.14 s, up to 4.12 s (1-3 s predicted).
+
+**What it means.**
+- Application-aware and transparent reclaiming are two different tools: suspend frees one session's 24 MiB in tens of milliseconds and nobody else notices; hibernate frees all 2.3 GB but only when nobody is served, and the next user pays 0.87 s.
+- Migration is cheap here because StreamSplat's state is small and does not change between keyframes: stop-and-copy fits inside one period, so pre-copy is not needed.
+- Preemption gives the idle GPU to a batch job at its full rate (1,088 updates per cycle, 45% of sharing's 2,414) without the users sharing the GPU with it, but in this implementation a joining user's first result comes 1.7 s later, and the users' p95 is 109 ms.
+  The tail is not a cost of preemption itself until the polling suspect is tested; that needs its own registered run.
+
+**Overturns.** Nothing earlier; G39 is the first measurement of PR #36's mechanisms. README's functional checks of 2026-12-11 are superseded by these numbers.
+
+**Files.** `experiments/visor/run_G39_visor-costs.sh`, `experiments/visor/g39.py`; raw outputs under `outputs/visor/G39/` (untracked).
+
+## G40 - The users' tail under preemption in G39 was the awake server asking cuda-checkpoint for the batch job's state every 0.5 s: asking only when the state can change brings the users' p95 back to 60 ms (58 ms without a batch job, 125 ms with the 0.5 s checks), with the batch job still frozen while users are served and at full rate otherwise
+
+**Question.**
+In G39's C2 the users' p50 matched no batch job, but their p95 was 109 ms against 60 ms, with slow results spread over the whole cycle.
+The suspect: while awake, `auto_hibernate()` ran `cuda-checkpoint --get-state` on the batch job every 0.5 s, a new process each time.
+Does asking only when the state can change remove the tail?
+
+**Setup.**
+- Lane: exploratory; registered and approved on 2026-12-12 (plan in the runner's header), run 2026-12-12 06:24-09:15Z on the RTX 6000 Ada, host t-3dgs-01-linux, driver 595.91.07 (the host's, as in G39; this runner did not yet write `meta.json`).
+- The one change: `--batch-poll s` in `bench/live_server.py`. 0.5 is G39's behaviour (`set_batch()` every 0.5 s while awake); 0 reads the PID file every 0.5 s and runs cuda-checkpoint only when the PID changes, at hibernate and at wake. `list` reports `batch_queries`, the number of cuda-checkpoint runs on the batch job.
+- As G39's part C: `bench/live.sh` defaults, a fresh server per run; cycles of 60 s with 4 users and 60 s without, 2 cycles per run, 3 runs per arm, arms interleaved. C0: no batch job. C2P: `--hibernate-after 10 --preempt --batch-poll 0.5`. C2E: the same with `--batch-poll 0`.
+- Bug checks: live_client's protocol checks, no traceback, no batch progress while users are served, C2E's batch job preempted and restored in every run, and C2E with fewer than 10 cuda-checkpoint runs per cycle.
+- Deviation: C0_3's first attempt ran beside another job's CPU work (CPU busy 57%) and was redone after a 2 h wait for the CPUs; kept as `c_C0_3_contaminated_2`. Every reported run is clean (CPU busy 1.7-9.4%).
+- Before the run, a functional check (not a measurement) showed the batch job frozen and restored under both settings, and 2 vs 18 cuda-checkpoint runs in 10 s awake.
+
+**Command.**
+```
+CUDA_CHECKPOINT=~/tools/cuda-checkpoint/cuda-checkpoint sg docker -c "bash experiments/visor/run_G40_preempt-polling.sh"
+bash experiments/visor/run_G40_preempt-polling.sh metrics      # outputs/visor/G40/metrics.json (experiments/visor/g40.py)
+```
+
+**Results** (6 cycles per arm; median over cycles, range over cycles in brackets; first results: 24 joins per arm).
+
+| | C0 no batch | C2P checks every 0.5 s | C2E checks on change |
+|---|---|---|---|
+| users' e2e p50 | 53.7 ms (52.5-56.3) | 57.7 ms (55.5-58.5) | 55.3 ms (54.0-57.0) |
+| users' e2e p95 | 57.9 ms (57-60) | 124.8 ms (100-136) | 60.0 ms (59-61) |
+| results over 80 ms | 0% (0-0.4%) | 9.3% (7.5-11.1%) | 0.2% (0-0.4%) |
+| cuda-checkpoint runs per cycle | - | 187-202 | 4 |
+| connect to first result (median, max) | 1.65, 2.03 s | 3.12, 3.89 s | 3.07, 4.12 s |
+| batch updates/s while users are served | - | 0 | 0 |
+| batch updates/s while nobody is | - | 22.7 | 23.0 |
+| batch updates per 120 s cycle | - | 1,085 | 1,096 |
+
+- C2P reproduces G39's tail (p95 125 against G39's 109 ms; 9% of results over 80 ms against 8-10%).
+- With the checks only on change, the tail is gone: C2E's p95 is within 2 ms of C0's, and its 4 cuda-checkpoint runs per cycle are the preempt at the first join and the restore after the last leave (each a get-state and a toggle).
+- The first-result cost of preemption is unchanged (3.07 against 3.12 s; C0 1.65 s): it is the freeze of the batch job and the wake, not the checks.
+
+**Predictions.**
+- P1 holds: C2E's p95 is 1.04 x C0's (≤ 1.25; refuted at ≥ 1.6).
+- P2 holds: C2P's p95 is 2.15 x C0's (≥ 1.5), so G39's tail reproduced and P1 explains it.
+- P3 holds: no batch progress while users are served in C2E; while nobody is, it runs at 1.01 x C2P's rate (≥ 0.9); the first-result median differs by 0.05 s (≤ 0.5).
+
+**What it means.**
+- Preemption itself does not slow the users down; their only cost is the first result, 1.4 s later (3.07 against 1.65 s), the batch job's freeze plus the server's wake.
+- How cuda-checkpoint is driven matters: one extra process every 0.5 s doubled the users' p95. Why a get-state on another process delays this one's updates is not measured here.
+- `--batch-poll 0` becomes the default (G39's runner now passes `--batch-poll 0.5` to keep its C2 as it ran).
+
+**Overturns.** Nothing; it explains G39's P4 tail (still refuted as registered).
+
+**Files.** `experiments/visor/run_G40_preempt-polling.sh`, `experiments/visor/g40.py` (with `g39.py`'s part C); raw outputs under `outputs/visor/G40/` (untracked).
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |
@@ -2339,3 +2589,12 @@ Nothing. It extends G28: the CPU part G28 measured is now optional.
 | Running the JPEG decode on its own thread keeps back-to-back StreamSplat at 0.97-1.02x pre-decoded frames (G30 P1) | G30 | 0.969x; with `--period 0` every release is at go, so the thread decodes ahead, yet its CPU time still slows the loop. |
 | Decoding each keyframe in the GPU loop on the CPU keeps the worst p95 within 0.05 s of pre-decoded frames (G30 P4, reported) | G30 | 0.11-0.76 s against 0.07 at 11-13 users: the inline decode's p99 is 31 ms; on a thread the tail matches. |
 | Capping the heavy user's process at 35% of the SMs costs 5-25% of the updates served with round-robin, and leaves the heavy user 2-5 updates/s against 4.5-5.5 (G31 P4) | G31 | 4.3% (15.1 against 15.8 /s); the heavy user got 5.1 /s under the cap and 5.8 under round-robin, all just outside in the cap's favour. |
+| Under 15% overload, weights keep 6 premium users at weight 4 within the SLO at worst p95 0.16-0.24 s while 12 best-effort users absorb the overload (G32 title, P4) | G35 | The short tail came from ordering equal passes by rank with the premium users at ranks 0-5: simulated 0.219 s, against 0.807-0.824 s at ranks 12-17 or with ties by release; GPU re-run pending. |
+| Elastic upgrades take the latency headroom, one saturated `elastic` run of two fails (1.000 s), so G27 P2 is refuted; and P4's `elastic` worst p95 0.48-1.00 s (G27) | G35 | Withdrawn until re-run: the `elastic` arm without `--phase` served releases back-filled from before a configuration change; admissions, qualities and the `floor` arm's latencies stand. |
+| Without phase, elastic upgrades miss the SLO in 3 of 4 runs (`elastic` worst p95 0.918-1.062 s), and G29 P4's jitter `elastic` range is refuted at 1.059-1.062 s (G29) | G35 | Withdrawn until re-run, as for G27; replayed under the rule now, jitter `elastic` passes at 0.343 s. The other three arms' latencies stand. |
+| With upgrades the light-load GPU is 25 points busier than at the floors (90.0 against 64.7%, busy share 0.91), and the `elastic` arms serve 3,556-3,558 and 2,935-2,937 updates, 2,915-2,917 with jitter (G27 P5, G29) | G35 | Withdrawn until re-run: the GPU time and the counts include back-filled releases, 1.0-3.4% of the updates in the replay. |
+| Phase costs the elastic arms about 1% of their updates (2,891-2,902 against 2,915-2,935), the releases skipped when a re-placed user's next release moves later (G29) | G35 | The unphased counts include back-filled releases; replayed under the rule now, phase serves 0.4-2.4% more. |
+| Every phase run meets the SLO, 8 of 8 (G29 P2) | G35 | Holds on p95, exit code and OOM only: no run checked that every release before its leave was served, and the replay leaves 1-2 releases at a leave in each jitter phase arm. |
+| G27's elastic arms reconfigure users 133 times light and 148 saturated (G27) | G35 | Counts changes undone at the same instant, when a leave and a join coincide; 57 and 86 in the replay under the rule now. |
+| Suspending a session lowers the allocator's allocated memory by its features' 24.3 ± 1 MiB (G39 P1) | G39 | 24.6-28.1 MiB, outside in 7 of 10: other users' updates move the allocator between the readings. The suspend reply (≤ 47 ms) and the resume (next result ≤ 0.93 s) hold. |
+| Preempting the batch job keeps users' p95 within 25% of no batch job and their first result within 1-3 s (G39 P4) | G39 | p95 109.4 ms against 59.7 ms (1.83 x), first result 3.14 s median, up to 4.12 s; p50 57.3 against 54.9 ms. |
