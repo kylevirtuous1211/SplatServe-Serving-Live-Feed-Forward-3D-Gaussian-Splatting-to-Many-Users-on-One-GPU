@@ -59,7 +59,7 @@ SplatVisor: each user's session is managed like a small virtual machine of the G
   preemption      --preempt <pidfile>: a best-effort GPU tenant (bench/batch_job.py, in this container's PID
                   namespace) gets the GPU only while this server hibernates; waking checkpoints it off the GPU
                   first, hibernating restores it after. The tenant's code knows nothing of it (spot VMs).
-                  --batch-poll s: how often an awake server asks cuda-checkpoint for the tenant's state (0: only
+                  --batch-poll s: how often an awake server asks cuda-checkpoint for the tenant's state (0, default: only
                   when its PID changes, at hibernate and at wake).
   ws /migrate     server to server: {"event": "offer", ...} answered {"ok", "token"}, then the features in binary
                   chunks and {"event": "end"}, answered {"ok"}; an offer must finish within 30 s, or its
@@ -1055,9 +1055,9 @@ def main():
                         help="SplatVisor: seconds with no running session before the process leaves the GPU (0: never)")
     parser.add_argument("--preempt", help="SplatVisor: PID file of a best-effort GPU tenant (bench/batch.sh) that runs "
                                            "only while this server hibernates")
-    parser.add_argument("--batch-poll", type=float, default=0.5,
-                        help="SplatVisor: seconds between state checks of the --preempt tenant while awake (0: only "
-                             "when its PID changes)")
+    parser.add_argument("--batch-poll", type=float, default=0,
+                        help="SplatVisor: seconds between state checks of the --preempt tenant while awake (0, the "
+                             "default: only when its PID changes; G40: checks every 0.5 s doubled the users' p95)")
     parser.add_argument("--cuda-checkpoint", default="cuda-checkpoint", help="NVIDIA's cuda-checkpoint binary")
     parser.add_argument("--snapshots", default="outputs/live/snapshots", help="SplatVisor: where snapshots are saved")
     parser.add_argument("--control-token", help="SplatVisor: /control commands other than list need ?token=<this>")

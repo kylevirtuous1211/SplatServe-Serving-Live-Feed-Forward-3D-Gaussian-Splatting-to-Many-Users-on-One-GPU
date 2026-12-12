@@ -2504,6 +2504,58 @@ C. Preempting a best-effort batch job (6 cycles per arm, from 3 runs; median ove
 
 **Files.** `experiments/visor/run_G39_visor-costs.sh`, `experiments/visor/g39.py`; raw outputs under `outputs/visor/G39/` (untracked).
 
+## G40 - The users' tail under preemption in G39 was the awake server asking cuda-checkpoint for the batch job's state every 0.5 s: asking only when the state can change brings the users' p95 back to 60 ms (58 ms without a batch job, 125 ms with the 0.5 s checks), with the batch job still frozen while users are served and at full rate otherwise
+
+**Question.**
+In G39's C2 the users' p50 matched no batch job, but their p95 was 109 ms against 60 ms, with slow results spread over the whole cycle.
+The suspect: while awake, `auto_hibernate()` ran `cuda-checkpoint --get-state` on the batch job every 0.5 s, a new process each time.
+Does asking only when the state can change remove the tail?
+
+**Setup.**
+- Lane: exploratory; registered and approved on 2026-12-12 (plan in the runner's header), run 2026-12-12 06:24-09:15Z on the RTX 6000 Ada, host t-3dgs-01-linux, driver 595.91.07 (the host's, as in G39; this runner did not yet write `meta.json`).
+- The one change: `--batch-poll s` in `bench/live_server.py`. 0.5 is G39's behaviour (`set_batch()` every 0.5 s while awake); 0 reads the PID file every 0.5 s and runs cuda-checkpoint only when the PID changes, at hibernate and at wake. `list` reports `batch_queries`, the number of cuda-checkpoint runs on the batch job.
+- As G39's part C: `bench/live.sh` defaults, a fresh server per run; cycles of 60 s with 4 users and 60 s without, 2 cycles per run, 3 runs per arm, arms interleaved. C0: no batch job. C2P: `--hibernate-after 10 --preempt --batch-poll 0.5`. C2E: the same with `--batch-poll 0`.
+- Bug checks: live_client's protocol checks, no traceback, no batch progress while users are served, C2E's batch job preempted and restored in every run, and C2E with fewer than 10 cuda-checkpoint runs per cycle.
+- Deviation: C0_3's first attempt ran beside another job's CPU work (CPU busy 57%) and was redone after a 2 h wait for the CPUs; kept as `c_C0_3_contaminated_2`. Every reported run is clean (CPU busy 1.7-9.4%).
+- Before the run, a functional check (not a measurement) showed the batch job frozen and restored under both settings, and 2 vs 18 cuda-checkpoint runs in 10 s awake.
+
+**Command.**
+```
+CUDA_CHECKPOINT=~/tools/cuda-checkpoint/cuda-checkpoint sg docker -c "bash experiments/visor/run_G40_preempt-polling.sh"
+bash experiments/visor/run_G40_preempt-polling.sh metrics      # outputs/visor/G40/metrics.json (experiments/visor/g40.py)
+```
+
+**Results** (6 cycles per arm; median over cycles, range over cycles in brackets; first results: 24 joins per arm).
+
+| | C0 no batch | C2P checks every 0.5 s | C2E checks on change |
+|---|---|---|---|
+| users' e2e p50 | 53.7 ms (52.5-56.3) | 57.7 ms (55.5-58.5) | 55.3 ms (54.0-57.0) |
+| users' e2e p95 | 57.9 ms (57-60) | 124.8 ms (100-136) | 60.0 ms (59-61) |
+| results over 80 ms | 0% (0-0.4%) | 9.3% (7.5-11.1%) | 0.2% (0-0.4%) |
+| cuda-checkpoint runs per cycle | - | 187-202 | 4 |
+| connect to first result (median, max) | 1.65, 2.03 s | 3.12, 3.89 s | 3.07, 4.12 s |
+| batch updates/s while users are served | - | 0 | 0 |
+| batch updates/s while nobody is | - | 22.7 | 23.0 |
+| batch updates per 120 s cycle | - | 1,085 | 1,096 |
+
+- C2P reproduces G39's tail (p95 125 against G39's 109 ms; 9% of results over 80 ms against 8-10%).
+- With the checks only on change, the tail is gone: C2E's p95 is within 2 ms of C0's, and its 4 cuda-checkpoint runs per cycle are the preempt at the first join and the restore after the last leave (each a get-state and a toggle).
+- The first-result cost of preemption is unchanged (3.07 against 3.12 s; C0 1.65 s): it is the freeze of the batch job and the wake, not the checks.
+
+**Predictions.**
+- P1 holds: C2E's p95 is 1.04 x C0's (≤ 1.25; refuted at ≥ 1.6).
+- P2 holds: C2P's p95 is 2.15 x C0's (≥ 1.5), so G39's tail reproduced and P1 explains it.
+- P3 holds: no batch progress while users are served in C2E; while nobody is, it runs at 1.01 x C2P's rate (≥ 0.9); the first-result median differs by 0.05 s (≤ 0.5).
+
+**What it means.**
+- Preemption itself does not slow the users down; their only cost is the first result, 1.4 s later (3.07 against 1.65 s), the batch job's freeze plus the server's wake.
+- How cuda-checkpoint is driven matters: one extra process every 0.5 s doubled the users' p95. Why a get-state on another process delays this one's updates is not measured here.
+- `--batch-poll 0` becomes the default (G39's runner now passes `--batch-poll 0.5` to keep its C2 as it ran).
+
+**Overturns.** Nothing; it explains G39's P4 tail (still refuted as registered).
+
+**Files.** `experiments/visor/run_G40_preempt-polling.sh`, `experiments/visor/g40.py` (with `g39.py`'s part C); raw outputs under `outputs/visor/G40/` (untracked).
+
 ## Refuted claims
 
 | Claim | Refuted by | Note |

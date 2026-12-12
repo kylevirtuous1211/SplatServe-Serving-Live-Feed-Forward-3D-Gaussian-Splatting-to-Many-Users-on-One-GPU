@@ -105,7 +105,8 @@ body_b() { start_server "$1" g39-a 8780; start_server "$1" g39-b 8781; driver b 
 body_c0() { start_server "$1" g39-a 8780; driver c "$1" --url $A --arm C0; }
 body_c1() { start_server "$1" g39-a 8780; start_batch "$1" g39-a; driver c "$1" --url $A --arm C1 --progress "$1/batch_progress.jsonl"; }
 body_c2() {
-  start_server "$1" g39-a 8780 --hibernate-after 10 --preempt "$1/batch.pid"; start_batch "$1" g39-a
+  # --batch-poll 0.5: C2 as it ran; the default became 0 after G40
+  start_server "$1" g39-a 8780 --hibernate-after 10 --preempt "$1/batch.pid" --batch-poll 0.5; start_batch "$1" g39-a
   driver c "$1" --url $A --arm C2 --progress "$1/batch_progress.jsonl"
 }
 

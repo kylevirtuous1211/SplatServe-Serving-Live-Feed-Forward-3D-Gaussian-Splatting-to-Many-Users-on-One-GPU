@@ -138,7 +138,7 @@ The monitor offers 搬到… with `monitor.html?peers=ws://127.0.0.1:8766`.
   - suspend replies within 47 ms and the session's next result comes within 0.93 s of resume; no other user was refused or got results out of order (their latency was not compared);
   - hibernate takes 1.0–1.1 s (2,312 MiB to no process) and wake 0.63–0.70 s; a user joining a hibernated server gets the first result 0.87 s later than on an awake one;
   - 20 migrations under load (16 other users): 58–128 ms each, no keyframe lost, the other users' p95 95.9 → 98.7 ms;
-  - preemption: the batch job does nothing while users are served and runs at its full rate otherwise (1,088 updates per 120 s cycle, against 2,414 when sharing), but a joining user's first result comes after 3.1 s instead of 1.45 s and the users' p95 is 109 ms (60 ms without, 115 ms sharing). The tail's cause is not yet tested.
+  - preemption: the batch job does nothing while users are served and runs at its full rate otherwise (1,088 updates per 120 s cycle, against 2,414 when sharing), but a joining user's first result comes after 3.1 s instead of 1.45 s and the users' p95 is 109 ms (60 ms without, 115 ms sharing). G40 found the tail's cause: the awake server ran `cuda-checkpoint --get-state` on the batch job every 0.5 s. Checking only when the state can change (`--batch-poll 0`, now the default) brings the users' p95 to 60 ms (58 ms without a batch job), with the batch job unchanged; the first result still comes after 3.1 s (1.65 s without).
 
 ## Browser viewer
 
