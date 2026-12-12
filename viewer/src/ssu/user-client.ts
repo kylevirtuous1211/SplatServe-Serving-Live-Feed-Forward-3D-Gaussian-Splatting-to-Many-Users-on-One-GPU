@@ -8,7 +8,7 @@
 //      send {"event":"shown","keyframe":k} so the server can measure end-to-end latency.
 //
 // URL parameters: server=ws://localhost:8765 (the fake server, ssu/fake-server.mjs, or the real one),
-// source=camera|pattern, connect=1 to connect on load, measure=<s> for G28's measurement (measure.ts),
+// source=camera|scene|pattern (pattern: G28's and G33's flat test picture), connect=1 to connect on load, measure=<s> for G28's measurement (measure.ts),
 // weight=<n> for the live server's weighted sharing (#28).
 import { sparkline, HISTORY } from './sparkline';
 import type { SsuStats } from './ssu-apply';
@@ -35,15 +35,19 @@ const video = $('video') as HTMLVideoElement;
 const pattern = $('pattern') as HTMLCanvasElement;
 const grab = document.createElement('canvas');
 grab.width = W; grab.height = H;
-type Source = 'camera' | 'file' | 'pattern';
-let source: Source = params.get('source') === 'pattern' ? 'pattern' : 'camera';
+type Source = 'camera' | 'file' | 'scene' | 'pattern';
+const DRAWN = (s: Source) => s === 'scene' || s === 'pattern';  // drawn on the canvas, not from the video element
+const asked = params.get('source');
+let source: Source = asked === 'pattern' || asked === 'scene' ? asked : 'camera';
+let sourceSeq = 0;  // the latest setSource call; an earlier one still awaiting the camera gives way
 let stream: MediaStream | null = null;
 let fileUrl: string | null = null;
 const INPUT_NOTE = $('input-note').textContent ?? '';
 const NOTES: Record<Source, string> = {
     camera: INPUT_NOTE,
     file: '影片檔：從這段影片目前播到的畫面裁 512 × 288 上傳，影片會循環播放。',
-    pattern: '測試場景：程式畫的 3D 街景（地板、兩側建築、不同距離的箱子），相機慢慢移動；用來確認重建出來是立體的。',
+    scene: '測試場景：程式畫的 3D 街景（地板、兩側建築、不同距離的箱子），相機慢慢移動；用來確認重建出來是立體的。',
+    pattern: '測試圖：平面的漸層、移動的圓和時鐘（G28、G33 的量測用這張）。',
 };
 
 async function startCamera(): Promise<boolean> {
@@ -54,10 +58,14 @@ async function startCamera(): Promise<boolean> {
         await video.play();
         return true;
     } catch (err) {
-        $('input-note').textContent = `開不了相機（${(err as Error).name}），改用測試場景。`;
-        $('input-note').classList.add('warn');
+        warn(`開不了相機（${(err as Error).name}），改用測試場景。`);
         return false;
     }
+}
+
+function warn(text: string) {
+    $('input-note').textContent = text;
+    $('input-note').classList.add('warn');
 }
 
 function stopCamera() {
@@ -74,8 +82,15 @@ function startFile(file: File) {
     video.srcObject = null;
     video.src = fileUrl;
     video.loop = true;
-    void video.play();
+    video.play().catch(() => fileFailed());
 }
+
+// A file the browser cannot decode: say so and upload the test scene instead of a silent fallback.
+function fileFailed() {
+    if (source !== 'file') return;
+    void setSource('scene').then(() => warn('這個影片檔瀏覽器播不了（格式或編碼不支援），改用測試場景；可以換一個 MP4 / WebM 檔。'));
+}
+video.addEventListener('error', () => { if (fileUrl) fileFailed(); });
 
 function stopFile() {
     if (!fileUrl) return;
@@ -87,25 +102,36 @@ function stopFile() {
 }
 
 async function setSource(s: Source) {
+    const seq = ++sourceSeq;
     let failed = false;
     if (s !== 'file') stopFile();
-    if (s === 'camera' && !(await startCamera())) { s = 'pattern'; failed = true; }
-    if (s === 'pattern') stopCamera();
+    if (s === 'camera' && !(await startCamera())) { s = 'scene'; failed = true; }
+    if (seq !== sourceSeq) {  // another source was chosen while the camera prompt was open
+        if (source !== 'camera') {
+            stopCamera();  // the camera had taken the video element over; give it back to the file
+            if (source === 'file') video.play().catch(() => fileFailed());
+        }
+        return;
+    }
+    if (DRAWN(s)) stopCamera();
     source = s;
-    video.hidden = s === 'pattern';
-    pattern.hidden = s !== 'pattern';
-    for (const k of ['camera', 'file', 'pattern'] as const) $(`src-${k}`).classList.toggle('on', s === k);
+    video.hidden = DRAWN(s);
+    pattern.hidden = !DRAWN(s);
+    for (const k of ['camera', 'file', 'scene'] as const) $(`src-${k}`).classList.toggle('on', s === k);
     if (!failed) {
         $('input-note').textContent = NOTES[s];
         $('input-note').classList.remove('warn');
     }
 }
 $('src-camera').onclick = () => setSource('camera');
-$('src-pattern').onclick = () => setSource('pattern');
+$('src-scene').onclick = () => setSource('scene');
 $('src-file').onclick = () => ($('file-input') as HTMLInputElement).click();
 $('file-input').onchange = () => {
-    const file = ($('file-input') as HTMLInputElement).files?.[0];
+    const input = $('file-input') as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';  // choosing the same file again fires change again
     if (!file) return;
+    sourceSeq++;  // a camera prompt still open gives way to the file
     startFile(file);
     void setSource('file');
 };
@@ -130,7 +156,7 @@ SCENE.push({ x: -2.4, z: 34, w: 2, h: 2, d: 2, color: [230, 200, 120] });
 const SKY: [number, number, number] = [200, 214, 228];
 const LIGHT = (() => { const l = [0.45, 0.8, -0.4]; const n = Math.hypot(...l); return l.map((v) => v / n); })();
 
-function drawPattern(now: number) {
+function drawScene(now: number) {
     const g = pattern.getContext('2d')!;
     const t = now / 1000;
     // Camera: eye height 1.6 m, drifting forward and back, side to side, turning a little.
@@ -215,14 +241,32 @@ function drawPattern(now: number) {
         fill(face.pts, face.c);
         for (const w of face.windows) fill(w, fog([48, 58, 72], face.depth));
     }
-    requestAnimationFrame(drawPattern);
 }
-requestAnimationFrame(drawPattern);
+
+// G28's and G33's test picture, unchanged (source=pattern): colour bands, a sweeping disc and a clock.
+function drawPattern(now: number) {
+    const g = pattern.getContext('2d')!;
+    const grad = g.createLinearGradient(0, 0, W, H);
+    grad.addColorStop(0, '#2b4a6b'); grad.addColorStop(1, '#6b4a2b');
+    g.fillStyle = grad; g.fillRect(0, 0, W, H);
+    const x = W / 2 + Math.sin(now / 1000) * W * 0.35;
+    g.fillStyle = '#d9c27a'; g.beginPath(); g.arc(x, H / 2, 40, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#e8ecf0'; g.font = '600 22px system-ui, sans-serif';
+    g.fillText(new Date().toLocaleTimeString('zh-TW', { hour12: false }), 16, 34);
+}
+
+// Only the canvas being uploaded is drawn; a camera or a video file draws nothing here.
+function drawInput(now: number) {
+    if (source === 'pattern') drawPattern(now);
+    else if (source === 'scene') drawScene(now);
+    requestAnimationFrame(drawInput);
+}
+requestAnimationFrame(drawInput);
 
 // One frame, middle cropped to 16:9 and scaled to 512 x 288, as a JPEG.
 function captureJpeg(): Promise<Blob> {
     const g = grab.getContext('2d')!;
-    if (source !== 'pattern' && video.videoWidth > 0) {
+    if (!DRAWN(source) && video.videoWidth > 0) {
         const vw = video.videoWidth, vh = video.videoHeight, want = W / H;
         let sw = vw, sh = vh;
         if (vw / vh > want) sw = vh * want; else sh = vw / want;
