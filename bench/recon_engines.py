@@ -93,15 +93,20 @@ class StreamVGGTEngine:
         return state
 
     def update(self, state, frame):
-        """(state, Gaussians); the caches in state are updated in place."""
+        """(state, Gaussians); the caches in state are updated in place, so a failed step (an OOM in a head) empties
+        them and the user's next keyframe starts over, instead of a half-written frame staying in the caches."""
         steps = self.steps
-        with torch.no_grad():
-            image = steps.to_image(frame, "cuda")
-            with torch.autocast("cuda", dtype=torch.bfloat16), steps.flash_aggregator(self.model):
-                out = steps.step(self.model, image, state, steps.AUTHOR_HEADS)
-                steps.trim(state, self.window)
-            result = gaussians(out["depth"][0, ..., 0], out["depth_conf"][0], image[0, 0])
-            torch.cuda.synchronize()
+        try:
+            with torch.no_grad():
+                image = steps.to_image(frame, "cuda")
+                with torch.autocast("cuda", dtype=torch.bfloat16), steps.flash_aggregator(self.model):
+                    out = steps.step(self.model, image, state, steps.AUTHOR_HEADS)
+                    steps.trim(state, self.window)
+                result = gaussians(out["depth"][0, ..., 0], out["depth_conf"][0], image[0, 0])
+                torch.cuda.synchronize()
+        except BaseException:
+            state.update(steps.new_state(self.model))
+            raise
         return state, result
 
 
