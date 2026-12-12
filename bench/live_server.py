@@ -58,8 +58,12 @@ SplatVisor: each user's session is managed like a small virtual machine of the G
   ws /migrate     server to server: {"event": "offer", ...} answered {"ok", "token"}, then the features in binary
                   chunks and {"event": "end"}, answered {"ok"}. Loopback only, as the server itself.
 
+Models (--model): streamsplat (default, the configuration above), or a point-map model with per-user memory,
+streamvggt or cut3r (bench/recon_engines.py), each drawn as one Gaussian per 2x2 pixels of its current view. One
+process serves one model; the three run side by side on one GPU, each on its own port.
+
   python -O bench/live_server.py [--port 8765] [--host 127.0.0.1] [--static viewer/dist] [--log events.jsonl]
-(bench/live.sh starts it in the StreamSplat image with the GPU.)
+(bench/live.sh starts it with the GPU, in the StreamSplat image or, with --model streamvggt|cut3r, the recon image.)
 """
 import argparse, asyncio, concurrent.futures, http, io, json, math, mimetypes, os, secrets, shutil, sys, threading, time
 import urllib.parse
@@ -201,7 +205,11 @@ class Server:
         self.decoder = concurrent.futures.ThreadPoolExecutor(max_workers=args.decoders)
         import update_format
         self.update_format = update_format
-        self.engine = Engine(args)
+        if args.model == "streamsplat":
+            self.engine = Engine(args)
+        else:  # the StreamSplat image has no recon code and needs none
+            import recon_engines
+            self.engine = recon_engines.ENGINES[args.model](args)
         self.service_estimate = self.warm_up()
         self.stride = capacity.Stride([1.0] * args.max_users) if args.policy == "wfq" else None
         self.last_served = -1
@@ -607,7 +615,8 @@ class Server:
         if user.previous is None or user.last_message is None:
             raise ValueError("no result yet")
         path = self.snapshot_path(name)
-        message, meta = user.last_message, {"rank": user.rank, "profile": user.profile, "t": now()}
+        message = user.last_message
+        meta = {"rank": user.rank, "profile": user.profile, "t": now(), "model": self.args.model}
 
         def save():
             torch = self.engine.torch
@@ -623,6 +632,9 @@ class Server:
 
         def load():
             saved = self.engine.torch.load(path, map_location="cpu")
+            model = saved["meta"].get("model", "streamsplat")
+            if model != self.args.model:
+                raise ValueError(f"snapshot {name} is of {model}, not {self.args.model}")
             device = "cpu" if user.state == "suspended" else "cuda"
             user.previous = tensors_to(saved["previous"], device)
             user.state_bytes = tensors_bytes(user.previous)
@@ -658,8 +670,8 @@ class Server:
             return buffer.getvalue()
         blob = await self.on_gpu(pack)
         times["packed"] = now()
-        offer = {"event": "offer", "profile": user.profile, "period": user.period, "quality": user.quality,
-                 "weight": user.weight, "state": was, "next_keyframe": user.next_keyframe,
+        offer = {"event": "offer", "model": self.args.model, "profile": user.profile, "period": user.period,
+                 "quality": user.quality, "weight": user.weight, "state": was, "next_keyframe": user.next_keyframe,
                  "next_release": user.next_release if was == "running" else None, "bytes": len(blob)}
         try:
             async with websockets.connect(url.rstrip("/") + "/migrate", max_size=None, compression=None) as peer:
@@ -704,6 +716,8 @@ class Server:
             running = offer.get("state") == "running"
             if offer.get("event") != "offer" or offer.get("profile") not in PROFILES:
                 raise ValueError("bad offer")
+            if offer.get("model", "streamsplat") != self.args.model:
+                raise ValueError(f"this server runs {self.args.model}, not {offer.get('model', 'streamsplat')}")
             if offer.get("state") not in ("running", "paused", "suspended"):
                 raise ValueError(f"cannot take a {offer.get('state')} session")
             if running and not self.fits(offer["period"]):
@@ -962,7 +976,8 @@ class Server:
             print(f"{time.strftime('%H:%M:%S')} SplatServe on {self.args.host}:{self.args.port}: one update "
                   f"{self.service_estimate * 1000:.1f} ms, admits about "
                   f"{int(self.args.admission_margin / self.service_estimate * self.args.period)} users at "
-                  f"{self.args.period} s, depth {self.args.depth_model}, policy {self.args.policy}", flush=True)
+                  f"{self.args.period} s, model {self.args.model}, depth {self.args.depth_model}, policy "
+                  f"{self.args.policy}", flush=True)
             await asyncio.Future()
 
 
@@ -973,7 +988,11 @@ def main():
     parser.add_argument("--static", help="the viewer's built files, served over HTTP on the same port")
     parser.add_argument("--period", type=float, default=1.0, help="seconds between a user's keyframes")
     parser.add_argument("--quality", type=float, default=17.7, help="dB shown to users (G24: novel frames at 1 Hz)")
-    parser.add_argument("--depth-model", choices=["vitl", "vitb", "vits"], default="vits")
+    parser.add_argument("--model", choices=["streamsplat", "streamvggt", "cut3r"], default="streamsplat")
+    parser.add_argument("--window", type=int, default=9,
+                        help="streamvggt: frames kept in the KV caches besides frame 0 (G37's trimmed cache)")
+    parser.add_argument("--weights", help="streamvggt, cut3r: the weights (default under third_party/weights)")
+    parser.add_argument("--depth-model", choices=["vitl", "vitb", "vits"], default="vits", help="streamsplat only")
     parser.add_argument("--admission-margin", type=float, default=0.89, help="G16's share of the measured rate")
     parser.add_argument("--policy", choices=["rr", "wfq"], default="rr")
     parser.add_argument("--allow-weight", action="store_true",
