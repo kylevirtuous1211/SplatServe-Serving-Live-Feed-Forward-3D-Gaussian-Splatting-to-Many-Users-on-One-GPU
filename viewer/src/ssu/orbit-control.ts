@@ -29,7 +29,7 @@ export class OrbitControl {
     readonly pivot: Vec3;
     private readonly home: Vec3;
     private readonly toWorld: Mat4 = mat4.identity();
-    private drag: { x: number; y: number; pan: boolean } | null = null;
+    private drag: { id: number; x: number; y: number; pan: boolean } | null = null;
 
     constructor(
         private readonly camera: Camera,
@@ -81,11 +81,11 @@ export class OrbitControl {
     private readonly down = (e: PointerEvent) => {
         if (!e.isPrimary) return;
         this.canvas.setPointerCapture(e.pointerId);
-        this.drag = { x: e.clientX, y: e.clientY, pan: e.button !== 0 || e.shiftKey };
+        this.drag = { id: e.pointerId, x: e.clientX, y: e.clientY, pan: e.button !== 0 || e.shiftKey };
     };
 
     private readonly move = (e: PointerEvent) => {
-        if (!this.drag) return;
+        if (!this.drag || e.pointerId !== this.drag.id) return;   // a second finger does not move the view
         const dx = e.clientX - this.drag.x, dy = e.clientY - this.drag.y;
         this.drag.x = e.clientX;
         this.drag.y = e.clientY;
@@ -105,6 +105,7 @@ export class OrbitControl {
     };
 
     private readonly up = (e: PointerEvent) => {
+        if (this.drag && e.pointerId !== this.drag.id) return;
         if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
         this.drag = null;
     };
