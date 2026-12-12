@@ -60,7 +60,7 @@ wait_free() {  # 30 s with no compute process on the GPU and the CPUs under 25% 
   local idle=0
   until [ "$idle" -ge 6 ]; do
     if [ -z "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)" ] && [ "$(cpu_busy 5)" -lt 25 ]; then
-      idle=$((idle + 1)); else idle=0; fi
+      idle=$((idle + 1)); else idle=0; sleep 5; fi
   done
 }
 
@@ -81,11 +81,11 @@ one_run() {  # one_run <run> <users> <margin>: 0 clean, 2 contaminated, 1 failed
   local run=$1 users=$2 margin=$3 name="g34-$$" spid ready=0
   mkdir -p "$run"
   "$PY" - "$run" "$users" "$margin" <<'EOF'
-import json, subprocess, sys, time
+import json, socket, subprocess, sys, time
 run, users, margin = sys.argv[1:4]
 git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True).stdout.strip()
 json.dump({"commit": git("rev-parse", "HEAD"), "dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
-           "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "users": int(users), "margin": float(margin),
+           "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "users": int(users), "margin": float(margin), "host": socket.gethostname(),
            "gpu": subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version,clocks.max.sm", "--format=csv,noheader"],
                                  capture_output=True, text=True).stdout.strip()}, open(f"{run}/meta.json", "w"), indent=1)
 EOF
@@ -188,13 +188,20 @@ def run_numbers(run):
             "service_p50": pct(service, .5), "updates_per_s": rate, "drops": drops,
             "power_w": sum(power) / len(power) if power else None,
             "joules_per_update": (sum(power) / len(power)) / rate if power and rate else None,
-            "contamination": (run / "contamination.txt").read_text().strip()}
+            "contamination": (run / "contamination.txt").read_text().strip(),
+            "gpu": json.loads((run / "meta.json").read_text()).get("gpu"),
+            "host": json.loads((run / "meta.json").read_text()).get("host"),
+            "users_offered": json.loads((run / "meta.json").read_text()).get("users")}
 
 metrics = {"step1": {}, "step2": {}}
 for path in sorted(out.glob("step1/n*/r*/contamination.txt")):
     metrics["step1"].setdefault(int(path.parent.parent.name[1:]), {})[path.parent.name] = run_numbers(path.parent)
 for path in sorted(out.glob("step2/r*/contamination.txt")):
     metrics["step2"][path.parent.name] = run_numbers(path.parent)
+metrics["gpu"] = sorted({r["gpu"] for reps in metrics["step1"].values() for r in reps.values()}
+                        | {r["gpu"] for r in metrics["step2"].values()})
+metrics["step1_not_all_admitted"] = [f"N={n} {name}: {r['admitted']}" for n, reps in metrics["step1"].items()
+                                     for name, r in reps.items() if r["admitted"] != n]
 both = [n for n, reps in metrics["step1"].items() if len(reps) == 2 and all(r["pass"] for r in reps.values())]
 metrics["capacity"] = max(both) if both else None
 for n, reps in sorted(metrics["step1"].items()):
@@ -204,6 +211,8 @@ for n, reps in sorted(metrics["step1"].items()):
               f"p50 {r['outside_p50'] * 1000:.1f} ms, service p50 {r['service_p50'] * 1000:.1f} ms, {r['updates_per_s']:.2f} upd/s, "
               f"drops {r['drops']}, {r['power_w'] or 0:.0f} W, {r['joules_per_update'] or 0:.2f} J/upd, {r['contamination']}")
 print("capacity (both repeats):", metrics["capacity"])
+print("GPU, driver, max SM clock in every run:", metrics["gpu"])
+print("step 1 runs where not every offered user was admitted:", metrics["step1_not_all_admitted"] or "none")
 for name, r in sorted(metrics["step2"].items()):
     print(f"step 2 {name}: admitted {r['admitted']}, rejected {r['rejected']}, pass {r['pass']} ({r['missing_slo']} miss), "
           f"worst e2e p95 {r['e2e_p95_worst']:.3f} s, median e2e p50 {r['e2e_p50_median'] * 1000:.0f} ms, drops {r['drops']}, "

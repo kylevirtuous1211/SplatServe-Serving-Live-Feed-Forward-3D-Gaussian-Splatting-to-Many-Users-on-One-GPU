@@ -2306,7 +2306,7 @@ Nothing. It extends G28: the CPU part G28 measured is now optional.
 
 ---
 
-## G34 - The live server, with real WebSocket users uploading JPEGs over loopback, serves 20 users at 1 Hz within the SLO (worst p95 0.18-0.44 s); 21 and 22 pass one repeat of two. Outside the GPU loop an update spends 7 ms. Its admission control admits 22 of 30, and 1-4 of them miss the SLO, because the update-time estimate falls to 38-40 ms while few users are served, against 45-46 ms at 20 users
+## G34 - The live server, with real WebSocket users uploading JPEGs over loopback, serves 20 users at 1 Hz within the SLO (worst p95 0.27-0.44 s at 20 users); 21 and 22 pass one repeat of two. Outside the GPU loop an update spends 7 ms. Its admission control admits 22 of 30, and 1-4 of them miss the SLO, consistent with its update-time estimate falling to 38-40 ms while few users are served, against 45-46 ms at 20 users
 
 **Question.**
 Issues #20 and #3. Every capacity so far (G16-G32) simulated its users inside the server process. The live server (`bench/live_server.py`, #28) takes real WebSocket connections: it receives a JPEG, decodes it on a CPU thread, runs StreamSplat, encodes q8, sends it, and gets `shown` back.
@@ -2319,6 +2319,7 @@ How many users does it keep within the SLO, how much of the end-to-end time is o
 - SLO: a result for every uploaded keyframe except keyframe 0 and the last, and p95 of e2e (the JPEG's arrival to `shown`) <= 1 s. A run passes when every admitted user meets it.
 - Step 1: admission off, N = 18-26, 2 repeats, G2's stopping rule; capacity = the largest N where both repeats pass. Step 2: the server's admission (margin 0.89), 30 users offered, 2 repeats.
 - Contamination (redo): more than one GPU process, or CPUs over 25% busy on average. Bug checks: the client's protocol checks and no traceback in the server log.
+- Machine: the RTX 6000 Ada on host t-3dgs-01, driver 595.91.07 and max SM clock 3105 MHz in every run's `meta.json` (the metrics command prints it). The host was not recorded in `meta.json` then; the runner now records it. G36 (#34) measured driver 595.112.07 on another machine.
 - Runs: 2026-12-09 12:19-12:52Z, after 2b84ecd. No run contaminated (one GPU PID everywhere, CPUs 3.9-10.7% busy), none redone; bug checks passed. Step 1 stopped after N = 24.
 
 **Command.**
@@ -2348,8 +2349,8 @@ bash experiments/live/run_G34_live-capacity.sh metrics   # re-derives outputs/li
 - The service time grows with load, from 42 ms at 18 users to 45-46 ms from 20 users on; the e2e median rises from 53 ms to about 0.45 s once the queue builds.
 - Outside the GPU loop (e2e minus the server's arrival-to-encoded time), an update spends 6.7-7.8 ms at the median at every N: JPEG decode, encoding hand-off, the WebSocket send and `shown` over loopback.
 - The client's capture-to-result time matches the server's e2e within 1 ms at the median.
-- GPU power 225-258 W; 12.4-13.4 J per update, falling slightly with load.
-- Admission: the warm-up measured 48.2 and 43.6 ms per update ("admits about 18" and "about 20"), but the estimate the server admitted with (load / users at each admission) fell to 38.1-40.0 ms. The estimate is an EWMA of measured updates, and while few users are served each update is faster. It admitted the 21st and 22nd users on that low estimate; at 22 users the service time is 45 ms, so the server was over capacity and 1-4 users missed the SLO.
+- GPU power 225-258 W; 12.4-13.4 J per update, falling slightly with load. The metrics command prints power, J per update and each run's CPU busy (from `contamination.txt`).
+- Admission: the warm-up measured 48.2 and 43.6 ms per update ("admits about 18" and "about 20"), but the estimate the server admitted with (load / users at each admission) fell to 38.1-40.0 ms. The estimate is an EWMA of measured updates, and while few users are served each update is faster. It admitted the 21st and 22nd users on that low estimate; at 22 users the service time is 45 ms, and 1-4 users missed the SLO. This is consistent with the low estimate causing the over-admission, but no arm tests it (see below).
 
 **Against the predictions registered in the runner header.**
 - P1 capacity 21-24, refuted below 19 or above 25: **not refuted, below the estimate** (20).
@@ -2366,7 +2367,7 @@ About 34 minutes of GPU, unattended.
 - Whether admission with the loaded service time (45-46 ms) admits exactly 20: the fix is not run here and needs its own registration.
 
 **What it overturns.**
-G19's admission rule (admit while (admitted + 1) / period <= margin x the measured rate) assumed the measured rate holds under load. With an EWMA measured at low load it does not: the rate falls as users are added.
+Nothing outright. G19's admission rule (admit while (admitted + 1) / period <= margin x the measured rate) assumes the measured rate holds under load; here the EWMA measured at low load was 38-40 ms against 45-46 ms at 20 users, and the server admitted 22. This questions the rule for the live server, within this setup (one clip, loopback, margin 0.89), but does not refute G19.
 
 ---
 
