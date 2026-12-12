@@ -53,7 +53,9 @@ const NOTES: Record<Source, string> = {
 async function startCamera(): Promise<boolean> {
     if (stream) return true;
     try {
-        stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+        // a phone films the scene with its back camera; a laptop has none and keeps its own
+        stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
         video.srcObject = stream;
         await video.play();
         return true;
