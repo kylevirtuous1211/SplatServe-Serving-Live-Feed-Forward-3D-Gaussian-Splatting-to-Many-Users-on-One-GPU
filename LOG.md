@@ -2319,7 +2319,7 @@ How many users does it keep within the SLO, how much of the end-to-end time is o
 - SLO: a result for every uploaded keyframe except keyframe 0 and the last, and p95 of e2e (the JPEG's arrival to `shown`) <= 1 s. A run passes when every admitted user meets it.
 - Step 1: admission off, N = 18-26, 2 repeats, G2's stopping rule; capacity = the largest N where both repeats pass. Step 2: the server's admission (margin 0.89), 30 users offered, 2 repeats.
 - Contamination (redo): more than one GPU process, or CPUs over 25% busy on average. Bug checks: the client's protocol checks and no traceback in the server log.
-- Machine: the RTX 6000 Ada on host t-3dgs-01, driver 595.91.07 and max SM clock 3105 MHz in every run's `meta.json` (the metrics command prints it). The host was not recorded in `meta.json` then; the runner now records it. G36 (#34) measured driver 595.112.07 on another machine.
+- Machine: the RTX 6000 Ada on host t-3dgs-01-linux, driver 595.91.07 and max SM clock 3105 MHz in every run's `meta.json` (the metrics command prints it). The host was not recorded in `meta.json` then; the runner now records it. G36 (#34) measured driver 595.112.07 on another machine.
 - Runs: 2026-12-09 12:19-12:52Z, after 2b84ecd. No run contaminated (one GPU PID everywhere, CPUs 3.9-10.7% busy), none redone; bug checks passed. Step 1 stopped after N = 24.
 
 **Command.**
