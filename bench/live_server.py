@@ -95,9 +95,12 @@ STATES = ("running", "paused", "suspended", "queued", "migrating", "migrated")
 
 
 def tensors_to(value, device):
-    """A user's cached features (nested dicts of tensors, capacity.row_of) moved to `device`."""
+    """A user's state (nested dicts, lists and tuples of tensors: capacity.row_of, or a recon model's caches) moved to
+    `device`."""
     if isinstance(value, dict):
         return {key: tensors_to(item, device) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(tensors_to(item, device) for item in value)
     if hasattr(value, "to"):
         return value.to(device, non_blocking=False)
     return value
@@ -105,7 +108,9 @@ def tensors_to(value, device):
 
 def tensors_bytes(value):
     if isinstance(value, dict):
-        return sum(tensors_bytes(item) for item in value.values())
+        value = list(value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(tensors_bytes(item) for item in value)
     return value.numel() * value.element_size() if hasattr(value, "numel") else 0
 
 
@@ -260,6 +265,7 @@ class Server:
                     continue
                 user.previous, pred_gs = self.engine.update(user.previous, frame)
                 end = now()
+                user.state_bytes = tensors_bytes(user.previous)  # StreamVGGT's caches grow until the window is full
                 message = self.update_format.encode(pred_gs, 0, "q8", {"user": rank, "keyframe": keyframe,
                                                                        "release": release, "server_end": end})
             except torch.cuda.OutOfMemoryError as error:
