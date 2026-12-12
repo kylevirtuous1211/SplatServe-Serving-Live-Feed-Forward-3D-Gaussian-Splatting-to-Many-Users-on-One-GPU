@@ -8,11 +8,12 @@
   2. One update through bench/update_format.py q8: encode, decode, every value within half a step.
   3. decode_rgb on 512x288 and 640x360 JPEGs, and the live server's tensors_to / tensors_bytes on a StreamVGGT-like
      state (a dict of lists of (k, v) tuples, with None before the first frame).
+  4. A StreamVGGT step that fails after writing to the caches leaves them empty, so the next keyframe starts over.
 Prints RECON_GAUSSIANS_OK.
   docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD:ro" -w "$PWD" recon:05682bc-edd6d8c \\
     python -B probes/recon_gaussians_check.py
 """
-import io, math, sys
+import contextlib, io, math, sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench"))
@@ -81,4 +82,26 @@ moved = live_server.tensors_to(state, "cpu")
 assert isinstance(moved["kv"], list) and isinstance(moved["kv"][0], tuple) and moved["kv_camera"][0] is None
 assert torch.equal(moved["kv"][3][1], kv[3][1])
 assert live_server.tensors_bytes(state) == 4 * 2 * 384 * 4 + 10 * 4 + 10 * 2 == live_server.tensors_bytes(moved)
+
+class FailingSteps:
+    AUTHOR_HEADS = ()
+    to_image = staticmethod(lambda frame, device: frame)
+    flash_aggregator = staticmethod(lambda model: contextlib.nullcontext())
+    new_state = staticmethod(lambda model: {"kv": [None] * 4, "kv_camera": [None] * 2})
+
+    @staticmethod
+    def step(model, image, state, heads):
+        state["kv"][0] = (torch.zeros(1), torch.zeros(1))
+        raise RuntimeError("a head ran out of memory")
+
+
+engine = object.__new__(recon_engines.StreamVGGTEngine)
+engine.steps, engine.model, engine.window = FailingSteps, None, 9
+state = {"kv": [(torch.ones(1), torch.ones(1))] * 4, "kv_camera": [(torch.ones(1), torch.ones(1))] * 2}
+try:
+    engine.update(state, torch.zeros(3, 294, 518))
+    raise AssertionError("the failed step was swallowed")
+except RuntimeError:
+    pass
+assert state == FailingSteps.new_state(None), "a failed StreamVGGT step leaves empty caches"
 print("RECON_GAUSSIANS_OK")
