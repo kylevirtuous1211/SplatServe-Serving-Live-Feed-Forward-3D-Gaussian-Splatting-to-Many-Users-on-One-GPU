@@ -34,6 +34,7 @@ Memory is not the limit: 14 users use 4,884 MiB, about 10% of the card.
 | `probes/` | Checks that the runners call before they time anything: model equivalence, and the server's scheduling (`scheduler_check.py`, `serve_policy_check.py`). |
 | `LOG.md` | The experiment log: question, command, number and what each entry overturns. Read an entry when you need the evidence for a number. |
 | `.claude/rules/` | Rules for coding agents, such as the check before every push. |
+| `data/README.md` | Every kind of data the project uses (datasets, weights, recordings, outputs, images): where it lives, how to get it and whether it is in git. |
 | `docker/` | The StreamSplat image and the TeX image. |
 | `docs/reports/progress_2026-11/` | The report's LaTeX source and figures. |
 | `reproduce.sh` | Fetch, build, check and rerun everything below. |
